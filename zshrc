@@ -22,7 +22,7 @@ zmodload -i zsh/complist
 compinit -d ~/.zcompdump_capture
 
 # . <(npm completion)
-# [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
+[ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
 
 source ~/antigen/antigen.zsh
 antigen bundle zsh-users/zsh-syntax-highlighting
@@ -40,14 +40,6 @@ zstyle ':notify:*' error-icon "https://media3.giphy.com/media/10ECejNtM1GyRy/200
 zstyle ':notify:*' error-title "Fail"
 zstyle ':notify:*' success-icon "https://s-media-cache-ak0.pinimg.com/564x/b5/5a/18/b55a1805f5650495a74202279036ecd2.jpg"
 zstyle ':notify:*' success-title "Success"
-
-# # Add the following to your shell init to set up gpg-agent automatically for every shell
-# if [ -f ~/.gnupg/.gpg-agent-info ] && [ -n "$(pgrep gpg-agent)" ]; then
-#     source ~/.gnupg/.gpg-agent-info
-#     export GPG_AGENT_INFO
-# else
-#     eval $(gpg-agent --daemon --write-env-file ~/.gnupg/.gpg-agent-info)
-# fi
 
 
 # export NVM_DIR="$HOME/.nvm"
