@@ -1,17 +1,17 @@
 #! /usr/bin/env zsh
 # Source any other dot files
 # Just .aliases right now git-completion.bash
-#for file in ~/.{keys,prompt}; do
-#  [ -r "$file" ] && source "$file"
-#done
-#autoload -U promptinit; promptinit
+for file in ~/.{aliases,prompt}; do
+  [ -r "$file" ] && source "$file"
+done
+autoload -U promptinit; promptinit
 unset file
 bindkey -v
 # Disable zsh autocorrect
-#zstyle ':completion:*' menu select
-#zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
-#setopt completeinword
-#zstyle ':completion:*:*:git:*' script /usr/local/etc/bash_completion.d/git-completion.bash
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+setopt completeinword
+zstyle ':completion:*:*:git:*' script /usr/local/etc/bash_completion.d/git-completion.bash
 
 # set editing-mode vi
 set blink-matching-paren on
@@ -25,10 +25,19 @@ set blink-matching-paren on
 [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
 
 source ~/antigen/antigen.zsh
+antigen use oh-my-zsh
 antigen bundle zsh-users/zsh-syntax-highlighting
 antigen bundle zsh-users/zsh-autosuggestions
 #antigen bundle marzocchi/zsh-notify
 antigen bundle mafredri/zsh-async
+antigen bundle git
+antigen bundle heroku
+antigen bundle pip
+antigen bundle lein
+antigen bundle command-not-found
+#antigen theme robbyrussell
+# Syntax highlighting bundle.
+antigen bundle zsh-users/zsh-syntax-highlighting
 
 antigen apply
 

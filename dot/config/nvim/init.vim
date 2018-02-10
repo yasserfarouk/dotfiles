@@ -1,7 +1,4 @@
 
-let g:vim_bootstrap_langs = "python"
-let g:vim_bootstrap_editor = "nvim"       " nvim or vim
-
 " Setup dein  ---------------------------------------------------------------{{{
   if (!isdirectory(expand("$HOME/.config/nvim/repos/github.com/Shougo/dein.vim")))
     call system(expand("mkdir -p $HOME/.config/nvim/repos/github.com"))
@@ -157,7 +154,7 @@ let g:vim_bootstrap_editor = "nvim"       " nvim or vim
   call dein#add('Quramy/vison')
   call dein#add('ryanoasis/vim-devicons')
   call dein#local('~/GitHub', {},['oceanic-next'])  
-  call dein#local(flazz/vim-colorschemes')
+  call dein#local('flazz/vim-colorschemes')
   
   if dein#check_install()
     call dein#install()
@@ -1035,11 +1032,7 @@ let g:vimshell_user_prompt = 'fnamemodify(getcwd(), ":~")'
 let g:vimshell_prompt =  '$ '
 
 " terminal emulation
-if g:vim_bootstrap_editor == 'nvim'
-  nnoremap <silent> <leader>sh :terminal<CR>
-else
-  nnoremap <silent> <leader>sh :VimShellCreate<CR>
-endif
+nnoremap <silent> <leader>sh :terminal<CR>
 
 "*****************************************************************************
 "" Functions

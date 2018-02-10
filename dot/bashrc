@@ -287,7 +287,7 @@ function extract() {
 
 alias x=extract
 
-# [ -f ~/.fzf.bash ] && source ~/.fzf.bash
+[ -f ~/.fzf.bash ] && source ~/.fzf.bash
 
 [[ -e "$HOME/anaconda/bin/activate.sh" ]] && source "$HOME/anaconda/bin/activate.sh"
 [[ -e "$HOME/anaconda3/bin/activate.sh" ]] && source "$HOME/anaconda3/bin/activate.sh"
