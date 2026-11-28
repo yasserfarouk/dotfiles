@@ -136,6 +136,9 @@ echo "Keeping the Mac awake while coding agents run (lid open)"
 "$(dirname "$0")/base/programs/bin/agent-awake" install || echo "Warning: agent-awake install failed"
 "$(dirname "$0")/base/programs/bin/screen-translate" build || echo "Warning: screen-translate build failed (needs the Xcode command line tools)"
 
+echo "Building ~/Applications/ZipShare.app (zip + password + Outlook drafts, GUI for zipshare)"
+"$(dirname "$0")/base/programs/bin/zipshare" install || echo "Warning: ZipShare build failed (needs the Xcode command line tools)"
+
 echo "Turning off window / Dock / Finder animations (instant window moves with AeroSpace)"
 defaults write -g NSAutomaticWindowAnimationsEnabled -bool false
 defaults write -g NSWindowResizeTime -float 0.001

@@ -48,7 +48,8 @@ extract = [
 	{ run = 'ya pub extract --list %s', desc = "Extract here" },
 ]
 play = [
-	{ run = 'mpv --force-window %s', orphan = true },
+	{ run = 'open %s',                 desc = "Play", for = "macos" },  # default app (IINA/VLC); no mpv here
+	{ run = 'mpv --force-window %s', orphan = true, desc = "Play", for = "linux" },
 	{ run = 'mediainfo %s1; echo "Press enter to exit"; read _', block = true, desc = "Show media info", for = "unix" },
 ]
 
