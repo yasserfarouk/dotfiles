@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""zipshare: zip files and folders (optionally password-protected) and draft Outlook emails to send them.
+
+Usage: zipshare [options] PATH...
+  -o, --output FILE.zip   output file (default: NAME.zip next to the first PATH; never overwrites, adds -2, -3, ...)
+  -n, --name NAME         archive name (default: the single PATH's name, else zip-YYYYMMDD-HHMM)
+  -p, --password          encrypt with a generated password (printed and copied to the clipboard)
+  -P, --set-password PW   encrypt with PW instead of a generated one
+  --zipcrypto             legacy ZipCrypto encryption (opens with a double-click in Windows Explorer, but weak);
+                          the default is AES-256 (needs 7-Zip / 7zz; Windows users need 7-Zip, Lhaplus, CubeICE, ...)
+  -a, --all, --everything keep everything; by default dotfiles (.*), __pycache__, *.pyc, *~, *.swp, *.tmp, ~$* Office
+                          lock files, Thumbs.db, desktop.ini, __MACOSX inside folders are left out
+                          (a PATH you name explicitly is always included)
+  -x, --exclude GLOB      also leave out names matching GLOB (repeatable)
+  -l, --limit SIZE        warn above SIZE (default 20M, env ZIPSHARE_LIMIT; K/M/G suffixes); asks whether to go on
+                          and goes on by itself after 60 s without an answer (no terminal: warns and goes on)
+  -y, --yes               do not ask about the size
+  -e, --email ADDRS       draft an Outlook email to ADDRS (separated by , ; : or space) with the zip attached, plus a
+                          second one with only the password (repeatable); nothing is sent, you check and press Send
+  -s, --subject TEXT      subject of the zip email (default "Files: NAME.zip")
+  -m, --message TEXT      body text of the zip email
+  --dry-run               list what would go in and the total size, create nothing
+  --json                  machine-readable output (used by the ZipShare app)
+  zipshare install        build ~/Applications/ZipShare.app (drag & drop GUI with the same options)
+"""
+import argparse, datetime, fnmatch, json, os, re, secrets, select, shutil, string, subprocess, sys, tempfile, time
+import urllib.parse
+
+DEFAULT_IGNORE = [".*", "__pycache__", "*.pyc", "*.pyo", "*~", "*.swp", "*.swo", "*.tmp", "*.temp", "~$*",
+                  "Thumbs.db", "desktop.ini", "Icon\r", "__MACOSX"]
+PW_CHARS = "".join(c for c in string.ascii_letters + string.digits if c not in "0O1lI")
+PATH_EXTRA = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", "")] + PATH_EXTRA)
+JSON = False
+
+
+def log(msg):
+    print(msg, file=sys.stderr if JSON else sys.stdout, flush=True)
+
+
+def die(msg):
+    if JSON:
+        print(json.dumps({"ok": False, "error": msg}))
+    else:
+        print(f"zipshare: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_size(s):
+    s = str(s).strip().upper().rstrip("B")
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}.get(s[-1:], 1)
+    return int(float(s[:-1] if s[-1:] in "KMG" else s) * mult)
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+
+def ignored(name, patterns):
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def collect(paths, patterns):
+    """[(source, arcname)], top-level names made unique."""
+    items, used = [], set()
+    for p in paths:
+        p = os.path.abspath(os.path.expanduser(p.rstrip("/") or "/"))
+        if not os.path.lexists(p):
+            die(f"no such file or folder: {p}")
+        base = os.path.basename(p)
+        stem, ext = (base, "") if os.path.isdir(p) else os.path.splitext(base)
+        top, n = base, 2
+        while top.lower() in used:
+            top, n = f"{stem}-{n}{ext}", n + 1
+        used.add(top.lower())
+        if not os.path.isdir(p) or os.path.islink(p):
+            items.append((p, top))
+            continue
+        items.append((p, top + "/"))
+        for root, dirs, files in os.walk(p):
+            dirs[:] = sorted(d for d in dirs if not ignored(d, patterns))
+            rel = os.path.relpath(root, p)
+            for d in dirs:
+                items.append((os.path.join(root, d), os.path.normpath(os.path.join(top, rel, d)) + "/"))
+            for f in sorted(files):
+                if not ignored(f, patterns):
+                    items.append((os.path.join(root, f), os.path.normpath(os.path.join(top, rel, f))))
+    return items
+
+
+def total_size(items):
+    return sum(os.lstat(s).st_size for s, a in items if not a.endswith("/"))
+
+
+def ask_continue(msg, timeout=60):
+    log(f"WARNING: {msg}")
+    if not sys.stdin.isatty() or JSON:
+        log("(no terminal to ask: going on)")
+        return True
+    print(f"Go on? [Y/n] (going on in {timeout} s) ", end="", flush=True)
+    r, _, _ = select.select([sys.stdin], [], [], timeout)
+    if not r:
+        print("\nno answer: going on")
+        return True
+    return not sys.stdin.readline().strip().lower().startswith("n")
+
+
+def unique(path):
+    stem, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(path):
+        path, n = f"{stem}-{n}{ext}", n + 1
+    return path
+
+
+def make_zip(items, out, password, zipcrypto):
+    stage = tempfile.mkdtemp(prefix="zipshare-")
+    try:
+        for src, arc in items:  # stage the filtered tree (APFS clones: instant, no extra space)
+            dst = os.path.join(stage, arc)
+            if arc.endswith("/"):
+                os.makedirs(dst, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dst)
+            elif subprocess.run(["cp", "-c", "-p", src, dst], capture_output=True).returncode:
+                shutil.copy2(src, dst)
+        tops = sorted({a.split("/")[0] for _, a in items})
+        tmp_out = os.path.join(stage, ".out.zip")
+        seven = shutil.which("7zz") or shutil.which("7z")
+        if password and not zipcrypto:
+            if not seven:
+                die("AES-256 needs 7-Zip (brew install sevenzip), or use --zipcrypto")
+            cmd = [seven, "a", "-tzip", "-mem=AES256", "-mx=7", "-snl", f"-p{password}", tmp_out, "--", *tops]
+        elif password:
+            cmd = ["zip", "-r", "-y", "-q", "-X", "-P", password, tmp_out, "--", *tops]
+        else:
+            cmd = ["zip", "-r", "-y", "-q", "-X", tmp_out, "--", *tops]
+        r = subprocess.run(cmd, cwd=stage, capture_output=True, text=True)
+        if r.returncode:
+            err = r.stdout + r.stderr
+            die(os.path.basename(cmd[0]) + " failed:\n" + (err.replace(password, "***") if password else err))
+        shutil.move(tmp_out, out)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def pbcopy(text):
+    subprocess.run(["pbcopy"], input=text.encode(), check=False)
+
+
+def osa(script, *args):
+    return subprocess.run(["osascript", "-", *args], input=script, capture_output=True, text=True)
+
+
+def new_outlook():
+    r = subprocess.run(["defaults", "read", "com.microsoft.Outlook", "IsRunningNewOutlook"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() == "1"
+
+
+LEGACY_DRAFT = """
+on run argv
+  set {subj, body, addrs, att} to {item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv}
+  tell application "Microsoft Outlook"
+    set m to make new outgoing message with properties {subject:subj, plain text content:body}
+    set AppleScript's text item delimiters to ","
+    repeat with a in text items of addrs
+      make new to recipient at m with properties {email address:{address:(a as text)}}
+    end repeat
+    if att is not "" then make new attachment at m with properties {file:(POSIX file att)}
+    open m
+    activate
+  end tell
+end run
+"""
+
+WINDOW_NAMES = """
+tell application "System Events" to tell process "Microsoft Outlook"
+  set AppleScript's text item delimiters to linefeed
+  return (name of every window) as text
+end tell
+"""
+
+FRONT = """
+tell application "System Events"
+  set p to first process whose frontmost is true
+  set t to ""
+  try
+    set t to name of window 1 of p
+  end try
+  return (name of p) & linefeed & t
+end tell
+"""
+
+RAISE = """
+on run argv
+  tell application "Microsoft Outlook" to activate
+  tell application "System Events" to tell process "Microsoft Outlook"
+    set frontmost to true
+    perform action "AXRaise" of (first window whose name starts with (item 1 of argv))
+  end tell
+end run
+"""
+
+PASTE_FILE = """
+on run argv
+  set the clipboard to (POSIX file (item 1 of argv))
+  delay 0.3
+  tell application "System Events" to keystroke "v" using command down
+end run
+"""
+
+
+def aero_windows(subject):
+    """AeroSpace ids of the Outlook windows whose title starts with subject (empty without AeroSpace)."""
+    if not shutil.which("aerospace"):
+        return []
+    r = subprocess.run(["aerospace", "list-windows", "--all", "--format",
+                        "%{window-id}|%{app-name}|%{window-title}"], capture_output=True, text=True)
+    out = []
+    for line in r.stdout.splitlines():
+        wid, app, title = (line.split("|", 2) + ["", ""])[:3]
+        if app == "Microsoft Outlook" and title.startswith(subject):
+            out.append(wid)
+    return out
+
+
+def focus_window(subject, old_ids):
+    """Bring the new Outlook window whose title starts with subject to the front; True if it is."""
+    new = [w for w in aero_windows(subject) if w not in old_ids]
+    if new:
+        subprocess.run(["aerospace", "focus", "--window-id", new[-1]], capture_output=True)
+    elif old_ids:
+        return False  # only older drafts with this subject: do not paste into one of them
+    else:
+        osa(RAISE, subject)
+    time.sleep(0.8)
+    app, _, title = osa(FRONT).stdout.strip().partition("\n")
+    return app == "Microsoft Outlook" and title.startswith(subject)
+
+
+def draft(addrs, subject, body, attachment=None):
+    """Open an Outlook compose window; returns a note when the attachment needs adding by hand."""
+    if not new_outlook():
+        r = osa(LEGACY_DRAFT, subject, body, ",".join(addrs), attachment or "")
+        if r.returncode == 0:
+            return None
+    # New Outlook has no compose scripting: mailto: fills To/Subject/Body, then paste the file into it
+    q = urllib.parse.urlencode({"subject": subject, "body": body.replace("\n", "\r\n")},
+                               quote_via=urllib.parse.quote)
+    old_ids = aero_windows(subject)
+    url = "mailto:" + ",".join(urllib.parse.quote(a, safe="@") for a in addrs) + "?" + q
+    subprocess.run(["open", "-a", "Microsoft Outlook", url], check=True)
+    if not attachment:
+        return None
+    for _ in range(60):  # wait for the compose window
+        if [w for w in aero_windows(subject) if w not in old_ids] if shutil.which("aerospace") else \
+                any(n.startswith(subject) for n in osa(WINDOW_NAMES).stdout.splitlines()):
+            break
+        time.sleep(0.25)
+    else:
+        return "compose window not found: attach the zip by hand"
+    time.sleep(1.0)  # let the editor take the focus
+    if not focus_window(subject, old_ids):
+        return "could not bring the draft to the front: attach the zip by hand"
+    r = osa(PASTE_FILE, attachment)
+    if r.returncode:
+        return "could not paste the zip (allow Accessibility for this app): attach it by hand"
+    time.sleep(1.5)
+    return None
+
+
+def split_addrs(values):
+    out = []
+    for v in values or []:
+        out += re.findall(r'[^\s,;:<>"()\[\]]+@[^\s,;:<>"()\[\]]+', v)  # also "Name <a@x>; ..." from Outlook
+    return out
+
+
+def install():
+    here = os.path.dirname(os.path.realpath(__file__))
+    src = os.path.join(here, "zipshare-app.swift")
+    app = os.path.expanduser("~/Applications/ZipShare.app")
+    tmp = app + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(os.path.join(tmp, "Contents", "MacOS"))
+    os.makedirs(os.path.join(tmp, "Contents", "Resources"))
+    exe = os.path.join(tmp, "Contents", "MacOS", "ZipShare")
+    r = subprocess.run(["swiftc", "-O", "-swift-version", "5", "-parse-as-library", src, "-o", exe])
+    if r.returncode:
+        die("swiftc failed (needs the Xcode command line tools)")
+    shutil.copy2(os.path.realpath(__file__), os.path.join(tmp, "Contents", "Resources", "zipshare"))
+    with open(os.path.join(tmp, "Contents", "Info.plist"), "w") as f:
+        f.write("""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>ZipShare</string>
+  <key>CFBundleDisplayName</key><string>ZipShare</string>
+  <key>CFBundleIdentifier</key><string>com.yasser.zipshare</string>
+  <key>CFBundleExecutable</key><string>ZipShare</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>ZipShare drafts the emails in Microsoft Outlook.</string>
+  <key>CFBundleDocumentTypes</key><array><dict>
+    <key>CFBundleTypeName</key><string>Any file or folder</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>None</string>
+    <key>LSItemContentTypes</key><array><string>public.item</string><string>public.folder</string></array>
+  </dict></array>
+</dict></plist>
+""")
+    subprocess.run(["codesign", "--force", "--sign", "-", tmp], capture_output=True)
+    shutil.rmtree(app, ignore_errors=True)
+    os.rename(tmp, app)
+    subprocess.run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/"
+                    "Support/lsregister", "-f", app], capture_output=True)
+    print(f"installed {app} (drop files on it or its window; the CLI is bundled inside)")
+
+
+def main():
+    global JSON
+    if sys.argv[1:2] == ["install"]:
+        return install()
+    ap = argparse.ArgumentParser(prog="zipshare", add_help=False)
+    ap.add_argument("paths", nargs="*")
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("-o", "--output")
+    ap.add_argument("-n", "--name")
+    ap.add_argument("-p", "--password", action="store_true")
+    ap.add_argument("-P", "--set-password")
+    ap.add_argument("--zipcrypto", action="store_true")
+    ap.add_argument("-a", "--all", "--everything", dest="all", action="store_true")
+    ap.add_argument("-x", "--exclude", action="append", default=[])
+    ap.add_argument("-l", "--limit", default=os.environ.get("ZIPSHARE_LIMIT", "20M"))
+    ap.add_argument("-y", "--yes", action="store_true")
+    ap.add_argument("-e", "--email", action="append")
+    ap.add_argument("-s", "--subject")
+    ap.add_argument("-m", "--message")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    JSON = a.json
+    if a.help or not a.paths:
+        print(__doc__.split("\n", 1)[1].rstrip(), file=sys.stdout if a.help else sys.stderr)
+        sys.exit(0 if a.help else 2)
+
+    patterns = a.exclude + ([] if a.all else DEFAULT_IGNORE)
+    items = collect(a.paths, patterns)
+    files = [arc for _, arc in items if not arc.endswith("/")]
+    size, limit = total_size(items), parse_size(a.limit)
+    first = os.path.abspath(os.path.expanduser(a.paths[0].rstrip("/")))
+    name = a.name or (os.path.splitext(os.path.basename(first))[0] if len(a.paths) == 1 and not os.path.isdir(first)
+                      else os.path.basename(first) if len(a.paths) == 1
+                      else datetime.datetime.now().strftime("zip-%Y%m%d-%H%M"))
+    out = os.path.abspath(os.path.expanduser(a.output)) if a.output else os.path.join(os.path.dirname(first), name + ".zip")
+    if not out.lower().endswith(".zip"):
+        out += ".zip"
+    out = unique(out)
+
+    if a.dry_run:
+        if JSON:
+            print(json.dumps({"ok": True, "files": files, "size": size, "limit": limit, "output": out}))
+        else:
+            print("\n".join(files))
+            print(f"{len(files)} files, {human(size)} → {out}" + (f"  (above the {human(limit)} limit)" if size > limit else ""))
+        return
+    if size > limit and not a.yes and not ask_continue(f"{len(files)} files, {human(size)}: above the {human(limit)} limit"):
+        die("stopped")
+
+    password = a.set_password or (''.join(secrets.choice(PW_CHARS) for _ in range(16)) if a.password else None)
+    make_zip(items, out, password, a.zipcrypto)
+    zsize = os.path.getsize(out)
+    method = None if not password else ("ZipCrypto" if a.zipcrypto else "AES-256")
+    log(f"created {out} ({len(files)} files, {human(zsize)}{', ' + method if method else ''})")
+    if a.email and zsize > limit:
+        log(f"WARNING: the zip is {human(zsize)}, above {human(limit)}: the mail server may reject it")
+
+    notes, addrs = [], split_addrs(a.email)
+    zipname = os.path.basename(out)
+    if addrs:
+        subject = a.subject or f"Files: {zipname}"
+        body = a.message or (f"Please find attached {zipname}.\n" +
+                             ("The password follows in a separate email.\n" if password else ""))
+        n = draft(addrs, subject, body, out)
+        if n:
+            notes.append(n)
+            subprocess.run(["open", "-R", out])
+        if password:
+            draft(addrs, f"Password: {zipname}", f"The password for {zipname} (sent separately) is:\n\n{password}\n")
+        log(f"drafted in Outlook for {', '.join(addrs)}: check and press Send" + "".join(f"\nNOTE: {x}" for x in notes))
+    if password:
+        pbcopy(password)  # last, since drafting uses the clipboard
+        log(f"password ({method}, copied to the clipboard): {password}")
+    if JSON:
+        print(json.dumps({"ok": True, "output": out, "files": len(files), "size": zsize, "password": password,
+                          "method": method, "emailed": addrs, "notes": notes}))
+
+
+if __name__ == "__main__":
+    main()
