@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Move (or copy) files and folders into one of the tmux Alt-g folders (`project-dirs`: folder shortcuts such
 # as nec_projects, nec_activities, patents, papers_current, presentations first, then two levels below them, zoxide, ~/code, ...).
-# Never overwrites: an item whose name already exists in the destination is skipped and reported.
+# Each item gets a YYYYMMDD- prefix (unless its name already starts with a date); never overwrites: if that name
+# is taken, the old one is kept and the new one becomes YYYYMMDD-NAME-2.ext (-3, ...), reported.
 # Usage: sendto [-c] DEST FILE...    move FILE... into DEST (-c: copy)
 #        sendto --pick FILE...       fzf over the folders (enter move, ctrl-y copy); yazi binds this (g m)
 #        sendto --stash FILE...      remember FILE... for the next Alfred `sendto` (the Alfred file action does this)
@@ -21,20 +22,39 @@ notify() {
   [ -t 1 ] || osascript -e "display notification \"$(printf '%s' "$1" | sed 's/["\\]/\\&/g')\" with title \"sendto\"" >/dev/null 2>&1 || true
 }
 
+# a free name in DIR for NAME: YYYYMMDD-NAME (no prefix if NAME already starts with a date), then
+# YYYYMMDD-NAME-2.ext, -3, ... while taken (a dangling symlink counts as taken)
+free_name() {
+  local dir=$1 name=$2 base ext= cand n=2
+  base=$name
+  if [ ! -d "$3" ] && [[ $name =~ ^(.+[^.])(\.[A-Za-z0-9]{1,8})$ ]]; then base=${BASH_REMATCH[1]} ext=${BASH_REMATCH[2]}; fi
+  [[ $name =~ ^(19|20)[0-9]{6} ]] || { name=$(date +%Y%m%d)-$name base=$(date +%Y%m%d)-$base; }
+  cand=$name
+  while [ -e "$dir/$cand" ] || [ -L "$dir/$cand" ]; do cand=$base-$((n++))$ext; done
+  printf '%s\n' "$cand"
+}
+
 send() {
-  local copy= dest moved=0 skipped=()
+  local copy= dest moved=0 renamed=() name target
   [ "$1" = -c ] && { copy=1; shift; }
   dest=${1%/}; shift
   [ -d "$dest" ] || { notify "not a folder: $dest"; exit 1; }
   for f in "$@"; do
     f=${f%/}
     [ -e "$f" ] || continue
-    if [ -e "$dest/$(basename "$f")" ]; then skipped+=("$(basename "$f")"); continue; fi
-    if [ -n "$copy" ]; then cp -Rp "$f" "$dest/"; else mv "$f" "$dest/"; fi
+    while :; do # -n never overwrites; if something appeared under the name meanwhile, pick the next one
+      name=$(free_name "$dest" "$(basename "$f")" "$f") target=$dest/$name
+      if [ -n "$copy" ]; then
+        [ -e "$target" ] || [ -L "$target" ] || { cp -Rpn "$f" "$target" && break; }
+      else
+        mv -n "$f" "$target"; [ -e "$f" ] || [ -L "$f" ] || break
+      fi
+    done
     moved=$((moved + 1))
+    [[ $name = "$(date +%Y%m%d)-$(basename "$f")" || $name = "$(basename "$f")" ]] || renamed+=("$name")
   done
-  local msg="$([ -n "$copy" ] && echo copied || echo moved) $moved to ${dest/#$HOME/~}"
-  [ ${#skipped[@]} -eq 0 ] || msg+="; skipped (already there): ${skipped[*]}"
+  local msg="$([ -n "$copy" ] && echo copied || echo moved) $moved to ${dest/#$HOME/~} (date-prefixed)"
+  [ ${#renamed[@]} -eq 0 ] || msg+="; name taken, kept the old one, new as: ${renamed[*]}"
   notify "$msg"
 }
 
@@ -106,6 +126,6 @@ case ${1:-} in
     [ -n "$dest" ] || exit 0
     if [ "$key" = ctrl-y ]; then send -c "$dest" "$@"; else send "$dest" "$@"; fi
     sleep 1 ;; # let the message be read before yazi comes back
-  '' | -h | --help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  '' | -h | --help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) send "$@" ;;
 esac
