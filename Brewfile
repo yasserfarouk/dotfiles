@@ -142,7 +142,7 @@ brew "jq"
 brew "julia"
 brew "libyaml"
 brew "pandoc"
-brew "jupyterlab", restart_service: :changed
+brew "jupyterlab"  # no service: run `jupyter lab` when needed
 brew "languagetool", restart_service: :changed
 brew "perl"
 brew "latexindent"
