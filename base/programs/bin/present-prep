@@ -8,7 +8,16 @@ VPN), lets you tick what to stop in a checklist, does it, then tests the network
 loss, latency, jitter; captive portal; networkQuality speed + responsiveness, curl fallback) and says whether it is
 good enough to present / screen-share.
 
-Never touched: this terminal and its ancestors (kitty, tmux and the agents in it), Alfred, AeroSpace, Hammerspoon,
+Programs started in a terminal (tmux panes, kitty windows) are listed one row per job, named after the tmux session:
+what a shell or an agent launched (training runs, demos, servers). The pane's own shell, the agents (claude, codex,
+…), editors and their children (nvim LSPs) and MCP servers are not. Jobs are paused by default (SIGSTOP, resumed by
+restore; their shell shows them as suspended), or stopped (x: SIGINT like Ctrl-C, then SIGTERM) — servers listening
+on a port default to stop. Brew services listening on ports (nginx, mysql, jupyterlab, …) are stopped with
+`brew services kill` (still registered at login; restore starts them). KoshoDojo apps are one row, stopped by
+KoshoDojo's own killall.sh -y (what its --dry-run lists; kodoman is never stopped; PRESENT_PREP_KOSHODOJO = another
+killall.sh). Every row shows the TCP ports it listens on.
+
+Never touched: this terminal and its ancestors, Alfred, AeroSpace, Hammerspoon,
 Karabiner, Superkey, Finicky, Finder, Dock, Intune, the app that was in front when you pressed the hotkey, the
 presenting apps (PowerPoint, Keynote, Preview, Acrobat, Zoom, Teams, Webex), anything owned by root, and macOS's own
 agents (except the photo/media analysis ones, which are paused, not killed). Extra apps to keep: one bundle id or
@@ -21,13 +30,14 @@ quit / paused / changed is recorded in ~/.local/state/present-prep/state.json; `
 background processes are not restarted. iCloud Private Relay cannot be switched by a script: its Settings pane is
 opened for you (turn it off there, or "Limit IP address tracking" in the Wi-Fi network's details).
 
-Usage: present-prep toggle       presentation mode on (= --all) / off (= restore), whichever it isn't (⌃⌥⌘P, Alfred present)
-       present-prep              checklist (space toggles, a all, n none, ↩ apply, s skip to the network test, q quit)
+Usage: present-prep toggle       presentation mode on (the checklist) / off (restore), whichever it isn't (⌃⌥⌘P, Alfred present)
+       present-prep              checklist (space ticks, x pause ⇄ stop a job, a all, n none, ↩ apply, s skip to the
+                                 network test, q quit)
        present-prep --all        stop everything in the background that may slow you down, after one y/N
        present-prep net          the network test only (net --web: speed.cloudflare.com in the browser)
        present-prep restore      undo: reopen / resume / turn back on what the last run(s) stopped
        present-prep window [toggle|--all|net|restore]   the same in a floating kitty window, keeping the app in
-                                 front (⌃⌥⌘P = window toggle; Alfred present (toggle), presentpick (checklist),
+                                 front (⌃⌥⌘P = window toggle; Alfred present (toggle), presentall (--all),
                                  presentnet, presentoff)
 Shortcuts named "present-prep on" / "present-prep off" (Shortcuts.app) run when the mode turns on / off, e.g. to
 turn a Do Not Disturb Focus on and off (macOS has no command for Focus).
@@ -66,15 +76,15 @@ PRESENTING = {"com.microsoft.Powerpoint", "com.apple.iWork.Keynote", "com.apple.
               "com.cisco.webexmeetingsapp", "Cisco-Systems.Spark"}
 KEEP_NAMES = {"kitty", "tmux", "alfred", "aerospace", "hammerspoon", "karabiner-menu", "karabiner-elements", "superkey",
               "finicky", "finder", "dock", "loginwindow", "windowserver", "systemuiserver", "controlcenter",
-              "intunemdmagent", "zscaler", "zscalerservice", "zscalertunnel", "zsh", "bash", "fish", "login", "sshd", "ssh-agent", "present-prep", "python3"}
+              "intunemdmagent", "zscaler", "zscalerservice", "zscalertunnel", "sshd", "ssh-agent", "present-prep"}
 # background apps/tools that are always worth stopping before a talk (ticked even when idle right now)
 HOG_BUNDLE_PREFIXES = ("com.box.", "com.microsoft.OneDrive", "com.getdropbox.", "com.google.drivefs", "com.docker.",
                        "com.electron.ollama", "com.utmapp.", "com.parallels.", "com.adobe.acc", "com.adobe.AdobeCreativeCloud",
                        "com.valvesoftware.steam", "com.backblaze.", "ai.elementlabs.lmstudio", "org.m0k.transmission",
-                       "org.qbittorrent.", "com.microsoft.SyncReporter", "com.microsoft.autoupdate")
+                       "org.qbittorrent.", "com.microsoft.SyncReporter", "com.microsoft.SharePoint", "com.microsoft.autoupdate")
 HOG_EXES = {"colima", "limactl", "ollama", "rsync", "rclone"}
 # macOS agents that may hog CPU; paused (SIGSTOP) rather than killed, since launchd would restart them
-PAUSABLE = {"photoanalysisd", "mediaanalysisd", "photolibraryd", "mediaanalysisd-access", "VTDecoderXPCService"}
+PAUSABLE = {"photoanalysisd", "mediaanalysisd", "photolibraryd", "mediaanalysisd-access"}   # not VTDecoderXPCService: it decodes the call's video
 SYSTEM_PREFIXES = ("/System/", "/usr/", "/sbin/", "/bin/", "/Library/Apple/", "/private/", "/Library/Intune/")
 SPOTLIGHT = {"mds", "mds_stores", "mdworker_shared", "mdworker", "mdsync"}
 
@@ -314,48 +324,236 @@ def load_keep(extra):
     return keep
 
 
+def ps_extra():
+    """pid -> (start time, elapsed, full command line); the start time tells a reused pid apart"""
+    res = {}
+    for line in sh(["ps", "-Axww", "-o", "pid=,lstart=,etime=,args="]).stdout.splitlines():
+        f = line.split(None, 7)
+        if len(f) == 8 and f[0].isdigit():
+            res[int(f[0])] = (" ".join(f[1:6]), f[6], f[7])
+    return res
+
+
+def start_of(pid):
+    return " ".join(sh(["ps", "-o", "lstart=", "-p", str(pid)]).stdout.split())
+
+
+def listeners():
+    """pid -> sorted TCP ports it listens on"""
+    res, pid = defaultdict(set), None
+    for line in sh(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"], timeout=15).stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid:
+            m = re.search(r":(\d+)$", line)
+            if m:
+                res[pid].add(int(m.group(1)))
+    return {k: sorted(v) for k, v in res.items()}
+
+
+def launchd_labels():
+    res = {}
+    for line in sh(["launchctl", "list"]).stdout.splitlines():
+        f = line.split("\t")
+        if len(f) == 3 and f[0].isdigit():
+            res[int(f[0])] = f[2]
+    return res
+
+
+def terminal_roots(ps):
+    """pid -> label of the processes that own a terminal: tmux pane processes (label = session) and the direct
+    children of kitty (its windows' shells, label kitty)"""
+    env = dict(os.environ, LANG=os.environ.get("LANG") or "en_US.UTF-8")   # tmux mangles the query without UTF-8
+    roots = {}
+    out = sh(["tmux", "list-panes", "-a", "-F", "#{pane_pid}\t#{session_name}"], timeout=10, env=env).stdout
+    for line in out.splitlines():
+        f = line.split("\t")
+        if len(f) == 2 and f[0].isdigit():
+            roots[int(f[0])] = f[1]
+    kitties = {p for p, (_pp, _u, exe) in ps.items() if os.path.basename(exe) == "kitty"}
+    for p, (pp, _u, _exe) in ps.items():
+        if pp in kitties and p not in roots:
+            roots[p] = "kitty"
+    return roots
+
+
+SHELLS = {"zsh", "bash", "fish", "sh", "dash", "login", "-zsh", "-bash", "-fish", "-sh"}
+AGENTS = {"claude", "codex", "opencode", "pi", "copilot", "gemini", "aider"}
+# terminal programs whose children are theirs (LSP servers, git, previews …), never jobs of their own
+TERM_TOOLS = {"nvim", "vim", "vi", "yazi", "lazygit", "workmux", "tmux", "less", "man", "htop", "btop", "top", "fzf",
+              "ssh", "mosh-client", "watch", "tail", "sshto", "kitten"}
+KEEP_ARGS = ("/uv/tools/koma/", "kodoman")   # Koma's server (the Koma App needs it), KoshoDojo's registry
+KOSHO_KILLALL = os.environ.get("PRESENT_PREP_KOSHODOJO", os.path.join(HOME, "code/projects/koshodojo/killall.sh"))
+
+
+def is_agent(exe, args):
+    return "/claude/versions/" in exe or os.path.basename(exe) in AGENTS or os.path.basename(args.split()[0] if args else "") in AGENTS
+
+
+def is_interactive_shell(exe, args):
+    base = os.path.basename(exe)
+    if base not in SHELLS and not args.startswith("-"):
+        return False
+    words = args.split()
+    return len(words) <= 1 or all(w.startswith("-") for w in words[1:])   # `zsh -l`, `-zsh`; not `bash run.sh`
+
+
+def short_cmd(args):
+    i = args.find(" eval '")   # Claude Code's Bash tool: zsh -c 'source snapshot … && eval '\''CMD'\'' …'
+    if i >= 0:
+        args = args[i + 7:].split("' < /dev/null")[0].split("' && pwd -P")[0]
+    elif re.match(r"\S*\b(z|ba|da)?sh -c ", args):
+        args = re.sub(r"^\S*\b(z|ba|da)?sh -c ", "", args).strip("'\"")
+    args = re.sub(r"\s*[12]?>>?\s*\S+|\s*2>&1|\s*<\s*/dev/null", "", args)                       # redirections
+    # the first real command: skip `cd X`, `source X`, `export X`, `set -e`
+    parts = [x.strip(" ()") for x in re.split(r"\s*(?:;|&&|\|\||\n|\\012)\s*", args)]
+    parts = [x for x in parts if x and not re.match(r"(cd|source|\.|export|set|unset|setopt)\b", x)] or [args]
+    args = parts[0]
+    args = re.sub(r"^((timeout \d+\S*|nohup|exec|env|caffeinate( -\w+)*|uv run|\w+=\S*)\s+)+", "", args)  # wrappers, VAR=x
+    words = args.replace(HOME, "~").split()
+    if not words:
+        return "?"
+    words[0] = os.path.basename(words[0])
+    # `python -m x` / `uv run x` / `.venv/bin/python script.py`: drop the interpreter's directories
+    words = [os.path.basename(w) if i and w.startswith(("~/", "/")) and w.endswith(".py") else w for i, w in enumerate(words)]
+    return " ".join(words)
+
+
+def koshodojo_targets():
+    """pids KoshoDojo's own killall.sh would stop (its --dry-run), name and port; kodoman is never among them"""
+    if not os.access(KOSHO_KILLALL, os.X_OK):
+        return {}
+    out = sh([KOSHO_KILLALL, "--dry-run"], timeout=40).stdout
+    res = {}
+    for line in out.splitlines():
+        m = re.match(r"\s+(\d+)\s+(\S+)\s+(\d+|-)?\s*(\S+)", line)
+        if m:
+            res[int(m.group(1))] = (m.group(4), m.group(3) if m.group(3) and m.group(3) != "-" else "")
+    return res
+
+
 def scan(keep_extra, front):
     """-> (items, kept, system, warnings)"""
     res = {}
-    wifi_t = threading.Thread(target=lambda: res.__setitem__("wifi", wifi_info()))
-    wifi_t.start()
+    bg = [threading.Thread(target=lambda: None),
+          threading.Thread(target=lambda: res.__setitem__("kosho", koshodojo_targets())),
+          threading.Thread(target=lambda: res.__setitem__("checks", checks()))]
+    for t in bg:
+        t.start()
     g0, t0 = gpu_times(), time.time()
     top = top_sample()
     g1, dt = gpu_times(), time.time() - t0
-    ps, apps = ps_table(), gui_apps()
-    warn, fixes = checks()
+    ps, apps, extra, ports, labels = ps_table(), gui_apps(), ps_extra(), listeners(), launchd_labels()
+    roots = terminal_roots(ps)
     me, mine = os.getuid(), ancestors(ps, os.getpid())
     keep = load_keep(keep_extra)
     if front:
         keep.add(front.lower())
+    args_of = lambda p: extra.get(p, ("", "", ""))[2]
+    for t in bg[1:]:
+        t.join(timeout=45)
+    kosho = res.get("kosho") or {}
+    warn, fixes = res.get("checks") or ([], [])
 
-    groups = defaultdict(lambda: {"cpu": 0.0, "mem": 0.0, "gpu": 0.0, "pids": []})
+    def chain(p):
+        c, seen = [], set()
+        while p > 1 and p in ps and p not in seen:
+            seen.add(p)
+            c.append(p)
+            p = ps[p][0]
+        return c
+
+    def where(p):
+        """('job', root, session) for a program started from a terminal shell or an agent; ('term', None, None) for
+        the terminal's own processes (shells, agents, editors and their children); ('svc', label) for a brew
+        service; (None, …) otherwise"""
+        c = chain(p)
+        for q in c:
+            lab = labels.get(q, "")
+            if lab.startswith(("homebrew.mxcl.", "sh.brew.")):
+                return ("svc", lab, None)
+        idx = next((i for i, q in enumerate(c) if q in roots), None)
+        if idx is None:
+            return (None, None, None)
+        session = roots[c[idx]]
+        below = list(reversed(c[:idx + 1]))   # root … p
+        for q in below:
+            exe, a = ps[q][2], args_of(q)
+            if is_interactive_shell(exe, a) or is_agent(exe, a):
+                continue
+            if os.path.basename(exe) in TERM_TOOLS or re.search(r"\bmcp\b|mcp[-_]server|-mcp\b|lang(uage)?[-_]?server|"
+                                                                r"\blsp\b|--stdio\b", a, re.I) \
+                    or any(k in a for k in KEEP_ARGS):
+                return ("term", None, None)
+            return ("job", q, session)
+        return ("term", None, None)
+
+    groups = defaultdict(lambda: {"cpu": 0.0, "mem": 0.0, "gpu": 0.0, "pids": [], "reps": []})
+    kosho_group = {"cpu": 0.0, "mem": 0.0, "gpu": 0.0, "pids": []}
     for pid, (cpu, mem, _power) in top.items():
         if pid not in ps:
             continue
-        r = responsible(pid)
-        if r not in ps:
-            r = pid
-        # one row per app bundle: an app's helpers, login items and menu-bar agents (Box Helper, Box Local Com
-        # Server, …) are summed into it even when macOS makes them responsible for themselves
-        m = re.match(r"(/Applications/.*?\.app|%s/Applications/.*?\.app)/" % re.escape(HOME), ps[r][2])
-        g = groups[m.group(1) if m else r]
-        g.setdefault("reps", []).append(r)
+        gpu = max(0, g1[pid] - g0.get(pid, g1[pid])) / (dt * 1e9) * 100 if pid in g1 and dt > 0 else 0.0
+        if pid in kosho:
+            g = kosho_group
+        else:
+            kind, ref, session = where(pid) if ps[pid][1] == me else (None, None, None)
+            if kind == "job":
+                g = groups[("job", ref)]
+                g["session"] = session
+                g["reps"].append(ref)
+            elif kind == "svc":
+                g = groups[("svc", ref)]
+                g["reps"].append(pid)
+            else:
+                r = responsible(pid)
+                if r not in ps:
+                    r = pid
+                # one row per app bundle: an app's helpers, login items and menu-bar agents (Box Helper, Box Local
+                # Com Server, …) are summed into it even when macOS makes them responsible for themselves
+                m = re.match(r"(/Applications/.*?\.app|%s/Applications/.*?\.app)/" % re.escape(HOME), ps[r][2])
+                g = groups[m.group(1) if m else r]
+                g["reps"].append(r)
         g["cpu"] += cpu
         g["mem"] += mem
+        g["gpu"] += gpu
         g["pids"].append(pid)
-        if pid in g1 and dt > 0:
-            g["gpu"] += max(0, g1[pid] - g0.get(pid, g1[pid])) / (dt * 1e9) * 100
     grouped = {p for g in groups.values() for p in g["pids"]}
     for pid, a in apps.items():   # idle Dock apps too, so they can be quit
         if a.get("fg") and pid in ps and pid not in grouped:
             groups[pid]["pids"].append(pid)
             groups[pid]["reps"] = [pid]
 
+    def loadstr(g, pids):
+        pp = sorted({x for p in pids for x in ports.get(p, [])})
+        return (f"cpu {g['cpu']:4.0f}%  mem {fmt_mem(g['mem']):>6}" + (f"  gpu {g['gpu']:3.0f}%" if g["gpu"] >= 1 else "")
+                + (f"  :{','.join(map(str, pp[:4]))}" + ("…" if len(pp) > 4 else "") if pp else "")), pp
+
     items, kept, system = [], [], []
     spot_cpu = 0.0
     for key, g in groups.items():
-        # the representative: the group's registered app (Dock first), else its first responsible process
+        load, gports = loadstr(g, g["pids"])
+        heavy = g["cpu"] >= HEAVY_CPU or g["mem"] >= HEAVY_MEM or g["gpu"] >= HEAVY_GPU
+        listed = g["cpu"] >= LIST_CPU or g["mem"] >= LIST_MEM or g["gpu"] >= LIST_GPU or bool(gports)
+        if isinstance(key, tuple) and key[0] == "job":
+            if bool(set(g["pids"]) & mine) or not listed:
+                continue
+            j = key[1]
+            procs = [[p, extra.get(p, ("",))[0]] for p in g["pids"]]
+            up = extra.get(j, ("", "", ""))[1]
+            # servers (demos): stop them; compute (training): pause by default, resumable with restore
+            act = "stop" if gports else "pause"
+            items.append(item(f"job:{j}:{extra.get(j, ('',))[0]}", "job", f"{g['session']}: {short_cmd(args_of(j))}",
+                              load + (f"  up {up}" if up else ""), heavy, action=act, actions=["pause", "stop"],
+                              procs=procs, cpu=g["cpu"], mem=g["mem"]))
+            continue
+        if isinstance(key, tuple) and key[0] == "svc":
+            name = re.sub(r"^(homebrew\.mxcl\.|sh\.brew\.)", "", key[1])
+            if not listed:
+                continue
+            items.append(item(f"svc:{name}", "service", f"{name} (brew service)", load, heavy, service=name,
+                              procs=[[p, extra.get(p, ("",))[0]] for p in g["pids"]], cpu=g["cpu"], mem=g["mem"]))
+            continue
         cands = [p for p in g["reps"] + g["pids"] if p in apps]
         r = min(cands, key=lambda p: not apps[p].get("fg")) if cands else g["reps"][0]
         _ppid, uid, exe = ps[r]
@@ -363,14 +561,12 @@ def scan(keep_extra, front):
         name, bid = (app["name"], app.get("bid", "")) if app else app_of_path(exe)
         name = name or os.path.basename(exe)
         base = os.path.basename(exe)
-        load = f"cpu {g['cpu']:4.0f}%  mem {fmt_mem(g['mem']):>6}" + (f"  gpu {g['gpu']:3.0f}%" if g["gpu"] >= 1 else "")
-        heavy = g["cpu"] >= HEAVY_CPU or g["mem"] >= HEAVY_MEM or g["gpu"] >= HEAVY_GPU
-        listed = g["cpu"] >= LIST_CPU or g["mem"] >= LIST_MEM or g["gpu"] >= LIST_GPU
         hog = bid.startswith(HOG_BUNDLE_PREFIXES) or base in HOG_EXES
         if base in SPOTLIGHT:
             spot_cpu += g["cpu"]
         protected = (bool(set(g["pids"]) & mine) or bid in INFRA or bid in PRESENTING or bid.lower() in keep
-                     or name.lower() in keep or name.lower() in KEEP_NAMES or base.lower() in KEEP_NAMES)
+                     or name.lower() in keep or name.lower() in KEEP_NAMES or base.lower() in KEEP_NAMES
+                     or labels.get(r, "").startswith("com.yasser.") or any(k in args_of(r) for k in KEEP_ARGS))
         if protected:
             if listed:
                 kept.append((name, load))
@@ -381,23 +577,31 @@ def scan(keep_extra, front):
             continue
         if base in PAUSABLE:
             if listed:
-                items.append(item(f"pause:{r}", "pause", name, load, heavy, pids=g["pids"], exe=exe, cpu=g["cpu"]))
+                items.append(item(f"pause:{r}", "pause", name, load, heavy, cpu=g["cpu"],
+                                  procs=[[p, extra.get(p, ("",))[0]] for p in g["pids"]]))
             continue
         if not app and exe.startswith(SYSTEM_PREFIXES):
-            if listed:
+            if listed and not gports:   # macOS's own listeners (rapportd, ControlCenter AirPlay) aren't worth a row
                 system.append((name, load))
             continue
-        if app and not app.get("fg") and not (heavy or hog):   # menu-bar utilities (Thaw, …): only when heavy
+        if app and not app.get("fg") and not (heavy or hog or gports):   # menu-bar utilities (Thaw, …)
             continue
         if not (listed or (app and app.get("fg")) or hog):
             continue
-        if base in ("colima", "limactl") or os.path.basename(ps[r][2]) == "colima":
+        if base in ("colima", "limactl"):
             items.append(item(f"colima:{r}", "colima", "colima (Docker VM)", load, True, exe=exe, cpu=g["cpu"]))
         elif app and bid:
-            items.append(item(f"app:{bid}", "app", name, load, heavy or hog, bid=bid, pids=g["pids"], cpu=g["cpu"], mem=g["mem"]))
+            items.append(item(f"app:{bid}", "app", name, load, heavy or hog, bid=bid, pids=g["pids"], cpu=g["cpu"], mem=g["mem"],
+                              ports=gports))
         else:
-            items.append(item(f"proc:{r}", "proc", name, load, heavy or hog, cpu=g["cpu"],
-                              procs=[[p, ps[p][2]] for p in g["pids"] if ps[p][1] == me]))
+            items.append(item(f"proc:{r}", "proc", name, load, heavy or hog, cpu=g["cpu"], mem=g["mem"],
+                              procs=[[p, extra.get(p, ("",))[0]] for p in g["pids"] if ps[p][1] == me]))
+    if kosho:
+        names = ", ".join(f"{n}{':' + pt if pt else ''}" for n, pt in sorted(kosho.values()))
+        kg = kosho_group
+        heavy = kg["cpu"] >= HEAVY_CPU or kg["mem"] >= HEAVY_MEM or kg["gpu"] >= HEAVY_GPU
+        items.append(item("kosho", "kosho", f"KoshoDojo: {len(kosho)} app process(es) via killall.sh",
+                          f"cpu {kg['cpu']:4.0f}%  mem {fmt_mem(kg['mem']):>6}  {names}"[:120], heavy, cpu=kg["cpu"]))
     if spot_cpu >= 15:
         fixes.append(item("fix:spotlight", "fix", "Pause Spotlight indexing", f"mds using {spot_cpu:.0f}% cpu; sudo mdutil -a -i off",
                           True, restore={"spotlight": True}))
@@ -405,6 +609,7 @@ def scan(keep_extra, front):
     merged, by_prefix = [], {}
     for it in items:
         pre = next((x for x in HOG_BUNDLE_PREFIXES if it.get("bid", "").startswith(x)), None) if it["kind"] == "app" else None
+        pre = {"com.microsoft.SharePoint": "com.microsoft.OneDrive"}.get(pre, pre)   # OneDrive's sync service
         if pre is None:
             merged.append(it)
         elif pre in by_prefix:
@@ -412,6 +617,7 @@ def scan(keep_extra, front):
             m["bids"].append(it["bid"])
             m["cpu"] += it["cpu"]
             m["mem"] += it["mem"]
+            m["ports"] = sorted(set(m.get("ports", [])) | set(it.get("ports", [])))
             if len(it["title"]) < len(m["name"]):
                 m["name"] = it["title"]
         else:
@@ -421,17 +627,20 @@ def scan(keep_extra, front):
     for m in by_prefix.values():
         n = len(m["bids"])
         m["title"] = m["name"] + (f" ({n} apps)" if n > 1 else "")
-        m["detail"] = f"cpu {m['cpu']:4.0f}%  mem {fmt_mem(m['mem']):>6}"
-    items = merged
-    items.sort(key=lambda i: (not i["checked"], -i.get("cpu", 0)))
-    wifi_t.join(timeout=15)
-    warn += wifi_warnings(res.get("wifi"))
+        m["detail"] = f"cpu {m['cpu']:4.0f}%  mem {fmt_mem(m['mem']):>6}" + (f"  :{','.join(map(str, m['ports'][:4]))}" if m.get("ports") else "")
+    order = {"job": 0, "kosho": 1, "service": 2}
+    items = sorted(merged, key=lambda i: (not i["checked"], order.get(i["kind"], 3), -i.get("cpu", 0)))
     return fixes + items, sorted(kept, key=lambda k: k[0].lower()), system, warn
 
 
 # ---------------------------------------------------------------- checklist UI
 
-KIND_LABEL = {"fix": "fix ", "app": "quit", "proc": "kill", "pause": "pause", "colima": "stop"}
+KIND_LABEL = {"fix": "fix ", "app": "quit", "proc": "kill", "pause": "pause", "colima": "stop", "service": "stop",
+              "kosho": "stop", "job": "pause"}
+
+
+def label(it):
+    return it.get("action") or KIND_LABEL[it["kind"]]
 
 
 def checklist(items, warn, kept, system):
@@ -446,7 +655,8 @@ def checklist(items, warn, kept, system):
             h, w = scr.getmaxyx()
             put = lambda y, x, s, a=0: scr.addnstr(y, x, s, max(0, w - x - 1), a) if 0 <= y < h else None
             put(0, 0, "present-prep: tick what to stop", curses.A_BOLD)
-            put(1, 0, "space toggle  a all  n none  ↩ apply  s skip to the network test  q quit", curses.A_DIM)
+            put(1, 0, "space tick  x pause ⇄ stop (jobs)  a all  n none  ↩ apply  s skip to the network test  q quit",
+                curses.A_DIM)
             y = 2
             for lvl, text in warn:
                 put(y, 0, ("✗ " if lvl == BAD else "⚠ ") + text, curses.color_pair(3 if lvl == BAD else 2))
@@ -465,7 +675,7 @@ def checklist(items, warn, kept, system):
             for k, it in enumerate(items[off:off + rows]):
                 i = off + k
                 attr = curses.A_REVERSE if i == pos else 0
-                line = f"[{'x' if it['checked'] else ' '}] {KIND_LABEL[it['kind']]:5} {it['title'][:44]:44}  {it['detail']}"
+                line = f"[{'x' if it['checked'] else ' '}] {label(it):5} {it['title'][:52]:52}  {it['detail']}"
                 put(top_y + k, 0, line, attr | (curses.color_pair(4) if it["kind"] == "fix" else 0))
             if not items:
                 put(top_y, 0, "nothing to stop", curses.A_DIM)
@@ -486,6 +696,9 @@ def checklist(items, warn, kept, system):
             elif ch == ord(" ") and items:
                 items[pos]["checked"] = not items[pos]["checked"]
                 pos = min(pos + 1, len(items) - 1)
+            elif ch == ord("x") and items and items[pos].get("actions"):
+                acts = items[pos]["actions"]
+                items[pos]["action"] = acts[(acts.index(items[pos]["action"]) + 1) % len(acts)]
             elif ch == ord("a"):
                 for it in items:
                     it["checked"] = True
@@ -511,9 +724,39 @@ def save_state(st):
         json.dump(st, f, indent=1)
 
 
-def same_exe(pid, exe):
-    out = sh(["ps", "-o", "comm=", "-p", str(pid)]).stdout.strip()
-    return out == exe
+def same_proc(pid, ident):
+    """pid still the process we saw: same start time (older state files stored the executable instead)"""
+    if not ident:
+        return False
+    if ident.startswith("/"):
+        return sh(["ps", "-o", "comm=", "-p", str(pid)]).stdout.strip() == ident
+    return start_of(pid) == ident
+
+
+def signal_all(procs, sig):
+    done = []
+    for pid, ident in procs:
+        if same_proc(pid, ident):
+            try:
+                os.kill(pid, sig)
+                done.append([pid, ident])
+            except OSError:
+                pass
+    return done
+
+
+def stop_procs(procs, first=signal.SIGINT, grace=5):
+    """SIGINT (like Ctrl-C: training scripts can save), then SIGTERM after `grace` s; -> pids still alive"""
+    signal_all(procs, first)
+    for sig, wait in ((signal.SIGTERM, grace), (None, 3)):
+        deadline = time.time() + wait
+        while time.time() < deadline and any(same_proc(p, i) for p, i in procs):
+            time.sleep(0.3)
+        alive = [[p, i] for p, i in procs if same_proc(p, i)]
+        if not alive or sig is None:
+            return alive
+        signal_all(alive, sig)
+    return []
 
 
 def apply(selected, dry):
@@ -524,33 +767,37 @@ def apply(selected, dry):
     for it in selected:
         kind, title = it["kind"], it["title"]
         if dry:
-            print(f"  would {KIND_LABEL[kind].strip()}: {title}")
+            print(f"  would {label(it).strip()}: {title}")
             continue
         if kind == "app":
             for bid in it.get("bids", [it["bid"]]):
                 p = subprocess.Popen(["osascript", "-e", f'tell application id "{bid}" to quit'],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 quitting.append((dict(it, bid=bid, title=it["title"] if bid == it["bid"] else bid), p))
-        elif kind == "proc":
-            n = 0
-            for pid, exe in it["procs"]:
-                if same_exe(pid, exe):   # still the same program (pids get reused)
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                        n += 1
-                    except OSError:
-                        pass
-            print(f"  {OK if n else WARN} {title}: {'terminated' if n else 'already gone'}")
-        elif kind == "pause":
-            done = []
-            for pid in it["pids"]:
-                try:
-                    os.kill(pid, signal.SIGSTOP)
-                    done.append(pid)
-                except OSError:
-                    pass
-            st.setdefault("paused", []).extend([[p, it["exe"]] for p in done])
-            print(f"  {OK if done else WARN} {title}: {'paused (restore resumes it)' if done else 'already gone'}")
+        elif kind == "proc" or (kind == "job" and it.get("action") == "stop"):
+            alive = stop_procs(it["procs"], signal.SIGINT if kind == "job" else signal.SIGTERM)
+            print(f"  {OK if not alive else BAD} {title}: "
+                  + ("stopped" if not alive else "still running: kill -9 " + " ".join(str(p) for p, _ in alive)))
+        elif kind == "pause" or kind == "job":
+            done = signal_all(it["procs"], signal.SIGSTOP)
+            st.setdefault("paused", []).extend(done)
+            print(f"  {OK if done else WARN} {title}: " + ("paused; restore resumes it" + (" (its shell says suspended: `fg` there if"
+                  " you want it in front again)" if kind == "job" else "") if done else "already gone"))
+        elif kind == "service":
+            r = sh(["brew", "services", "kill", it["service"]], timeout=60)
+            time.sleep(1)
+            back = [p for p, i in it["procs"] if same_proc(p, i)]
+            ok = r.returncode == 0 and not back
+            if r.returncode == 0:
+                st.setdefault("services", [])
+                if it["service"] not in st["services"]:
+                    st["services"].append(it["service"])
+            print(f"  {OK if ok else BAD} {title}: " + ("stopped (still starts at login; restore starts it now)" if ok else
+                  (r.stderr.strip().splitlines() or ["still running"])[-1]))
+        elif kind == "kosho":
+            r = sh([KOSHO_KILLALL, "-y"], timeout=90)
+            left = koshodojo_targets()
+            print(f"  {OK if not left else BAD} {title}: " + ("stopped" if not left else f"{len(left)} still running (see killall.sh)"))
         elif kind == "colima":
             r = sh([it["exe"] if os.path.basename(it["exe"]) == "colima" else "colima", "stop"], timeout=120)
             if r.returncode == 0:
@@ -630,14 +877,18 @@ def restore(dry):
         print(f"  reopen {bid}")
         if not dry:
             sh(["open", "-g", "-j", "-b", bid])
-    for pid, exe in st.get("paused", []):
-        if same_exe(pid, exe):
-            print(f"  resume {os.path.basename(exe)} ({pid})")
+    for pid, ident in st.get("paused", []):
+        if same_proc(pid, ident):
+            print(f"  resume {short_cmd(sh(['ps', '-o', 'args=', '-p', str(pid)]).stdout.strip())[:60]} ({pid})")
             if not dry:
                 try:
                     os.kill(pid, signal.SIGCONT)
                 except OSError:
                     pass
+    for name in st.get("services", []):
+        print(f"  brew services start {name}")
+        if not dry:
+            sh(["brew", "services", "start", name], timeout=60)
     if st.get("colima"):
         print("  colima start (in the background)")
         if not dry:
@@ -745,13 +996,15 @@ def cloudflare():
 
 
 def network_test(wifi=None):
-    print(f"\n{C['b']}Network{C['0']} (about 30 s)")
+    print(f"\n{C['b']}Network{C['0']} (about 60 s)")
+    wifi_t = threading.Thread(target=lambda: res.__setitem__("wifi", wifi_info()))
+    res = {}
+    wifi_t.start()
     route = sh(["route", "-n", "get", "default"]).stdout
     gw, iface = re.search(r"gateway: (\S+)", route), re.search(r"interface: (\S+)", route)
     if not gw:
         print(f"  {BAD} no default route: not connected to a network")
         return
-    res = {}
     ts = [threading.Thread(target=lambda: res.__setitem__("gw", ping(gw.group(1)))),
           threading.Thread(target=lambda: res.__setitem__("net", ping("1.1.1.1")))]
     for t in ts:
@@ -781,6 +1034,11 @@ def network_test(wifi=None):
             verdict.append("packets are dropped beyond your router (ISP / venue network)")
         if na > 150 or nj > 30:
             verdict.append("high latency or jitter to the internet: video may lag or freeze")
+    wifi_t.join(timeout=20)
+    for lvl, text in wifi_warnings(res.get("wifi")):
+        print(f"  {lvl} {text}")
+        if lvl == BAD:
+            verdict.append(text)
     zscaler = bool(sh(["pgrep", "-x", "ZscalerTunnel"]).stdout.strip())
     portal = sh(["curl", "-s", "-m", "6", "http://captive.apple.com/hotspot-detect.html"], timeout=10)
     if "Success" not in portal.stdout:
@@ -879,8 +1137,8 @@ def main(argv):
             sys.exit(f"present-prep: unknown argument {a} (see --help)")
     try:
         if mode == "toggle":
-            # presentation / video-meeting mode on ⇄ off: on = close-all with one confirmation, off = restore
-            mode = "restore" if load_state().get("active") else "all"
+            # presentation / video-meeting mode on ⇄ off: on = the checklist (you pick), off = restore
+            mode = "restore" if load_state().get("active") else "check"
             print(f"{C['b']}Presentation mode {'OFF' if mode == 'restore' else 'ON'}{C['0']}")
         if mode == "restore":
             print(f"{C['b']}Restoring{C['0']}")
@@ -900,7 +1158,7 @@ def main(argv):
                 else:
                     print(f"\n{C['b']}Will stop:{C['0']}")
                     for i in chosen:
-                        print(f"  {KIND_LABEL[i['kind']]:5} {i['title'][:44]:44}  {i['detail']}")
+                        print(f"  {label(i):5} {i['title'][:52]:52}  {i['detail']}")
                     if kept:
                         print(f"{C['d']}kept: {', '.join(n for n, _ in kept)}{C['0']}")
                     ans = input(f"\nStop these {len(chosen)}? [y/N] ").strip().lower()

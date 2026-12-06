@@ -130,7 +130,7 @@ gaps.outer.right =      5
     cmd-alt-ctrl-j = 'exec-and-forget ~/bin/screen-translate'        # snap a region, OCR (Japanese/English) + on-device translate → clipboard
     cmd-alt-ctrl-l = 'exec-and-forget ~/bin/screen-translate show'   # snap a region, show its translation in a small floating panel (Esc closes)
     cmd-alt-ctrl-o = 'exec-and-forget ~/bin/screen-translate text'   # snap a region, copy its text (OCR incl. Japanese, no translation)
-    cmd-alt-ctrl-p = 'exec-and-forget ~/bin/present-prep window toggle'   # presentation / video-meeting mode on ⇄ off: quit background hogs (one y/N) + network test; again = reopen them (Alfred present)
+    cmd-alt-ctrl-p = 'exec-and-forget ~/bin/present-prep window toggle'   # presentation / video-meeting mode on ⇄ off: tick the jobs / servers / apps to pause or stop + network test; again = resume / reopen them (Alfred present)
     alt-w = 'exec-and-forget ~/.config/aerospace/workspace-picker.sh'   # list workspaces + apps, pick one
     alt-shift-t = 'exec-and-forget ~/.config/aerospace/safari-tab-to-workspace.sh'   # Safari: move current tab to a picked workspace
     alt-shift-b = 'exec-and-forget ~/.config/aerospace/browser-home.sh'   # browser window opened here by a link → back to the browser's main workspace (Safari: its tabs join that window); Finder window → 8
@@ -481,7 +481,7 @@ gaps.outer.right =      5
     if.window-title-regex-substring = '^kitty-float '
     run = 'layout floating'
 
-# present-prep's window (⌃⌥⌘P, Alfred present / presentpick / presentnet / presentoff) floats
+# present-prep's window (⌃⌥⌘P, Alfred present / presentall / presentnet / presentoff) floats
 [[on-window-detected]]
     if.app-id = 'net.kovidgoyal.kitty'
     if.window-title-regex-substring = '^present-prep$'
