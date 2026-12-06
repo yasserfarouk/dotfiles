@@ -2,6 +2,12 @@
 # Per-project overrides go in <repo>/.workmux.yaml.
 nerdfont: true
 
+# The default theme's highlight of the selected row in the sidebar/dashboard is
+# barely visible on a dark background; use a clearly lighter blue-grey.
+theme:
+  custom:
+    highlight_row_bg: "#45557a"
+
 # Worktrees live next to the repo as <repo>-<name> (the ~/bin/workmux wrapper adds
 # the <repo>- part on `add`), so relative paths like `../kodolib` in pyproject.toml
 # resolve the same as in the main checkout. Older ones in <repo>/.worktrees/ keep
