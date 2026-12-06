@@ -4,12 +4,14 @@
 # worktrees sort beside their repo in file explorers. workmux's worktree_prefix cannot hold the
 # repo name, hence this. Everything else (and add with --pr/-A/-n/--foreach/several -a, which
 # name worktrees themselves) passes through unchanged.
-self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")
+# Compare fully resolved paths (symlinks followed): with `.` in PATH and the shell in base/programs/bin, ./workmux and
+# the ~/bin/workmux link are both this script, and comparing only their folders made them exec each other forever.
+self=$(realpath "${BASH_SOURCE[0]}")
 real=
 IFS=: read -ra dirs <<<"$PATH"
 for d in "${dirs[@]}"; do
   c=$d/workmux
-  [ -x "$c" ] && [ "$(cd "$(dirname "$c")" && pwd -P)/workmux" != "$self" ] && { real=$c; break; }
+  [ -x "$c" ] && [ "$(realpath "$c")" != "$self" ] && { real=$c; break; }
 done
 [ -n "$real" ] || { echo "workmux: real binary not found on PATH" >&2; exit 127; }
 
