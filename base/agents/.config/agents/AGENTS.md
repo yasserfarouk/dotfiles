@@ -45,3 +45,9 @@ proposals / Idea Sheets, decks, forms, author fields) — never guess another on
 - **Department:** Knowledge Science Research Laboratories (KSR)
 - **Main group:** Agent Orchestration Platform Research Group (AOPRG)
 - **Secondary group:** AFF
+
+## Obsidian vault
+
+My current Obsidian vault is at
+`/Users/yasser/Library/CloudStorage/Box-Box/Yasser/storage/obsidian/yasser`
+(on Box). Use it whenever a task involves my notes, Obsidian or the vault.
