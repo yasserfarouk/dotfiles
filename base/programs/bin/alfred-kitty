@@ -16,8 +16,8 @@
 # copy its text (OCR, Japanese too) / copy its ja ↔ en translation / show the translation in a floating panel),
 # `pypi TEXT` (search pypi.org in the browser), `colima` (→ `colima-auto up/stop/status`: the docker VM, which
 # `use colima` projects start on entry and `colima-auto watch` stops when unused),
-# `present` (⌃⌥⌘P → `present-prep window toggle`: presentation / video-meeting mode on ⇄ off), `presentpick` (its
-# checklist of cpu / memory / gpu hogs), `presentnet` (network check), `presentoff` (reopen what it stopped),
+# `present` (⌃⌥⌘P → `present-prep window toggle`: presentation / video-meeting mode on (checklist) ⇄ off), `presentall`
+# (stop everything after one y/N), `presentnet` (network check), `presentoff` (resume / reopen what it stopped),
 # `dictate` (→ `koma-dictate`, the AeroSpace ⌃⌥⌘D: Alfred on Koma's `t` + Handy recording),
 # `ssh` (→ `sshto`: fuzzy-pick an ssh target, ↩ opens it in a new kitty tab, ⌥↩ in its own window),
 # `wm` (→ `wm-dash`: workmux dashboard in a centered, floating kitty window), `aero` (→ `aerospace-keys`: every AeroSpace
@@ -103,7 +103,7 @@ esac" \
     WF_PYPI="open \"https://pypi.org/search/?q=\$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote_plus(sys.argv[1]))' \"\$1\")\"" \
     WF_DICTATE="(sleep 0.3; '$bin/koma-dictate') >/dev/null 2>&1 &" \
     WF_PRESENT="'$bin/present-prep' window toggle" \
-    WF_PRESENTPICK="'$bin/present-prep' window" \
+    WF_PRESENTALL="'$bin/present-prep' window --all" \
     WF_PRESENTNET="'$bin/present-prep' window net" \
     WF_PRESENTOFF="'$bin/present-prep' window restore" \
     WF_COLIMA="out=\$('$bin/colima-auto' \"\$1\" 2>&1 | tail -4); osascript -e 'on run a' -e 'display notification (item 1 of a) with title \"colima\"' -e 'end run' \"\$out\"" \
@@ -175,8 +175,8 @@ MENU = [("new", "New NEC project / activity / patent / paper / code project / ta
         ("jpshow", "Snip a screen region, show its translation in a floating panel (⌃⌥⌘L)", "jpshow"),
         ("dictate", "Dictate a Koma task: Alfred `t` + Handy recording, ⌘Y stops, ↩ adds (⌃⌥⌘D)", "dictate"),
         ("pypi", "Search the Python Package Index", "pypi "),
-        ("present", "Presentation / video-meeting mode on ⇄ off: quit background hogs after one y/N + network test; off reopens them (⌃⌥⌘P)", "present"),
-        ("presentpick", "Presentation prep checklist: tick the cpu / memory / gpu hogs to stop, then the network test", "presentpick"),
+        ("present", "Presentation / video-meeting mode on ⇄ off: tick the jobs, servers and apps to pause / stop + network test; off resumes / reopens them (⌃⌥⌘P)", "present"),
+        ("presentall", "Presentation mode: stop everything in the background that may slow you down, after one y/N", "presentall"),
         ("presentnet", "Network check for a presentation: loss, latency, jitter, speed (networkQuality, Cloudflare)", "presentnet"),
         ("presentoff", "Presentation mode off: reopen / resume what present stopped", "presentoff"),
         ("colima", "Docker VM: up (stays on) / stop / status; projects with `use colima` start it themselves", "colima "),
@@ -215,7 +215,7 @@ plist = {
         script(ids[18], os.environ["WF_RECENT"]),
         keyword(ids[19], "alfredinstall", "Reinstall this workflow", "alfred-kitty install (restarts Alfred)", 2),
         script(ids[20], os.environ["WF_INSTALL"]),
-        listfilter(ids[21], "go", "alfred-kitty commands", "new, sendto, sendtonew, dl, lastdl, shot, proj, finder, term, ssh, note, wm, aero, repo, jpsnip, jptr, jpshow, dictate, pypi, colima, present, presentpick, presentnet, presentoff, alfredinstall", MENU),
+        listfilter(ids[21], "go", "alfred-kitty commands", "new, sendto, sendtonew, dl, lastdl, shot, proj, finder, term, ssh, note, wm, aero, repo, jpsnip, jptr, jpshow, dictate, pypi, colima, present, presentall, presentnet, presentoff, alfredinstall", MENU),
         script(ids[22], os.environ["WF_MENU"]),
         keyword(ids[23], "wm", "workmux dashboard", "In a centered, floating kitty window", 2),
         script(ids[24], os.environ["WF_DASH"]),
@@ -258,10 +258,10 @@ plist = {
                     ("stop", "Stop colima now", "stop"),
                     ("status", "Running? Which `use colima` projects are in use", "status")]),
         script(ids[53], os.environ["WF_COLIMA"]),
-        keyword(ids[54], "present", "Presentation mode on ⇄ off", "On: quit background hogs after one y/N, network test; off: reopen them (⌃⌥⌘P)", 2),
+        keyword(ids[54], "present", "Presentation mode on ⇄ off", "On: tick the jobs, servers and apps to pause / stop, network test; off: resume / reopen them (⌃⌥⌘P)", 2),
         script(ids[55], os.environ["WF_PRESENT"]),
-        keyword(ids[56], "presentpick", "Presentation prep checklist", "Tick the cpu / memory / gpu hogs and slowness sources to stop, then a network test", 2),
-        script(ids[57], os.environ["WF_PRESENTPICK"]),
+        keyword(ids[56], "presentall", "Presentation mode: stop everything", "Everything in the background that may slow you down, after one y/N; then a network test", 2),
+        script(ids[57], os.environ["WF_PRESENTALL"]),
         keyword(ids[58], "presentnet", "Network check for presenting", "Packet loss, latency, jitter, speed (networkQuality -s, speed.cloudflare.com)", 2),
         script(ids[59], os.environ["WF_PRESENTNET"]),
         keyword(ids[60], "presentoff", "Presentation mode off", "Reopen the apps / resume what present stopped", 2),
@@ -343,7 +343,7 @@ install() {
 	do shell script quoted form of \"$bin/alfred-kitty\" & \" run \" & quoted form of q & \" > /dev/null 2>&1 &\"
 end alfred_script"
   restart_alfred
-  echo "Alfred: file actions \"Open in Yazi\" / \"Open in tmux\" and keywords \"note\", \"proj\", \"new\" (⌃⌥⌘N), \"sendto\" (⌃⌥⌘M), \"sendtonew\", \"finder\", \"term\" (⌃⌥⌘T), \"ssh\", \"dl\", \"lastdl\", \"shot\", \"jpsnip\", \"jptr\", \"jpshow\", \"dictate\", \"pypi\", \"colima\", \"present\" (⌃⌥⌘P), \"presentpick\", \"presentnet\", \"presentoff\", \"wm\", \"aero\", \"repo\", \"alfredinstall\", \"go\" (menu) installed; terminal commands now run in kitty"
+  echo "Alfred: file actions \"Open in Yazi\" / \"Open in tmux\" and keywords \"note\", \"proj\", \"new\" (⌃⌥⌘N), \"sendto\" (⌃⌥⌘M), \"sendtonew\", \"finder\", \"term\" (⌃⌥⌘T), \"ssh\", \"dl\", \"lastdl\", \"shot\", \"jpsnip\", \"jptr\", \"jpshow\", \"dictate\", \"pypi\", \"colima\", \"present\" (⌃⌥⌘P), \"presentall\", \"presentnet\", \"presentoff\", \"wm\", \"aero\", \"repo\", \"alfredinstall\", \"go\" (menu) installed; terminal commands now run in kitty"
 }
 
 uninstall() {
