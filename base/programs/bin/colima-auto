@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# colima-auto — run colima (docker VM) only while a project that needs it is in use.
+#
+#   colima-auto start [DIR]   start colima in the background (returns at once) and
+#                             remember DIR (default $PWD) as a project that needs it
+#   colima-auto up            start it and keep it running (no auto-stop) until `stop`
+#   colima-auto stop          stop colima now
+#   colima-auto status        running?, pinned?, projects, which of them are in use
+#   colima-auto watch         (launchd) every $COLIMA_AUTO_INTERVAL s: stop colima once
+#                             no process has its working directory in a remembered
+#                             project (or its workmux worktrees DIR-*) for
+#                             $COLIMA_AUTO_GRACE s (default 10800 = 3 h)
+#   colima-auto install       stop brew's autostart of colima and start the watcher
+#                             (launchd com.yasser.colima-auto); uninstall undoes it
+#
+# Projects opt in with `use colima` in their .envrc (base/direnv direnvrc): entering
+# the folder starts colima; leaving it (closing every shell/nvim/agent there) stops it
+# after the grace period (3 h). `colima-auto up` (Alfred keyword `colima` → up) keeps it
+# on with no auto-stop until `colima-auto stop`.
+
+set -u
+export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
+
+label=com.yasser.colima-auto
+plist=$HOME/Library/LaunchAgents/$label.plist
+state=${XDG_STATE_HOME:-$HOME/.local/state}/colima-auto
+log=$HOME/Library/Logs/colima-auto.log
+dirs_file=$state/dirs
+pin_file=$state/pinned
+lock=$state/starting
+GRACE=${COLIMA_AUTO_GRACE:-10800}
+INTERVAL=${COLIMA_AUTO_INTERVAL:-60}
+
+mkdir -p "$state"
+touch "$dirs_file"
+
+say() { echo "$(date '+%F %T') $*" >>"$log"; }
+die() { echo "colima-auto: $*" >&2; exit 1; }
+
+# fast check (no `colima status`, which takes ~0.5 s): the lima host agent runs while the VM is up
+running() { pgrep -qf 'limactl hostagent.*colima' ; }
+
+starting() {
+  [ -d "$lock" ] || return 1
+  # a stale lock (start crashed) is dropped after 5 minutes
+  if [ -n "$(find "$lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; return 1; fi
+  return 0
+}
+
+remember() {
+  local d
+  d=$(cd "${1:-$PWD}" 2>/dev/null && pwd -P) || return 0
+  grep -qxF "$d" "$dirs_file" || echo "$d" >>"$dirs_file"
+}
+
+start_bg() {
+  running && return 0
+  mkdir "$lock" 2>/dev/null || { starting && return 0; mkdir "$lock" 2>/dev/null || return 0; }
+  say "starting colima${1:+ ($1)}"
+  # fully detached and from /, so neither direnv waits for it nor does its cwd pin a project
+  (cd / && nohup bash -c 'colima start >>"$1" 2>&1; rmdir "$2" 2>/dev/null' _ "$log" "$lock" </dev/null >/dev/null 2>&1 &)
+}
+
+# remembered projects that some process of ours has as its working directory
+in_use() {
+  local cwds d
+  cwds=$(lsof -a -u "$USER" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    if printf '%s\n' "$cwds" | grep -qE "^$(printf '%s' "$d" | sed 's/[][\.*^$+?(){}|/]/\\&/g')(-[^/]+)?(/|$)"; then
+      echo "$d"
+    fi
+  done <"$dirs_file"
+}
+
+watch() {
+  local idle=0
+  say "watcher started (grace ${GRACE}s)"
+  while :; do
+    if running && ! starting && [ ! -e "$pin_file" ] && [ -z "$(in_use)" ]; then
+      idle=$((idle + INTERVAL))
+      if [ "$idle" -ge "$GRACE" ]; then
+        say "no project in use for ${idle}s: stopping colima"
+        colima stop >>"$log" 2>&1
+        idle=0
+      fi
+    else
+      idle=0
+    fi
+    sleep "$INTERVAL"
+  done
+}
+
+status() {
+  if running; then echo "colima: running"; elif starting; then echo "colima: starting"; else echo "colima: stopped"; fi
+  [ -e "$pin_file" ] && echo "pinned (colima-auto up): no auto-stop until colima-auto stop"
+  echo "projects (use colima):"
+  local used d
+  used=$(in_use)
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    if printf '%s\n' "$used" | grep -qxF "$d"; then echo "  $d  (in use)"; else echo "  $d"; fi
+  done <"$dirs_file"
+  if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then echo "watcher: loaded (stops after ${GRACE}s unused)"; else echo "watcher: not installed (colima-auto install)"; fi
+}
+
+install() {
+  local self
+  self=$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")
+  if brew services list 2>/dev/null | grep -qE '^colima +(started|error|scheduled)'; then
+    brew services stop colima || true
+  fi
+  rm -f "$HOME/Library/LaunchAgents/homebrew.mxcl.colima.plist"
+  mkdir -p "${plist%/*}" "${log%/*}"
+  cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$self</string><string>watch</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict></plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  echo "colima-auto: colima no longer starts at login; \`use colima\` in an .envrc starts it, the watcher stops it ${GRACE}s after the last use (log $log)"
+}
+
+uninstall() {
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  rm -f "$plist"
+  echo "colima-auto: watcher removed (brew services start colima to start it at login again)"
+}
+
+case ${1:-status} in
+  start) remember "${2:-$PWD}"; start_bg "${2:-$PWD}" ;;
+  up) touch "$pin_file"; start_bg "pinned"; echo "colima: starting (stays up until colima-auto stop)" ;;
+  stop) rm -f "$pin_file"; say "stop requested"; colima stop ;;
+  status) status ;;
+  watch) watch ;;
+  install) install ;;
+  uninstall) uninstall ;;
+  forget) grep -vxF "$(cd "${2:-$PWD}" && pwd -P)" "$dirs_file" >"$dirs_file.tmp"; mv "$dirs_file.tmp" "$dirs_file" ;;
+  -h|--help|help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $1 (start|up|stop|status|watch|install|uninstall|forget)" ;;
+esac
