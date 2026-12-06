@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""present-prep: get the Mac ready for a presentation.
+
+Scans what is using CPU / memory / GPU (two samples 1 s apart; helper processes summed into the app responsible for
+them, as Activity Monitor does), checks the slowness sources it can see (Time Machine backup running, Low Power Mode,
+Spotlight indexing, iCloud Private Relay, battery, thermal limit, memory pressure, disk space, Wi-Fi band / signal,
+VPN), lets you tick what to stop in a checklist, does it, then tests the network (gateway and internet ping: packet
+loss, latency, jitter; captive portal; networkQuality speed + responsiveness, curl fallback) and says whether it is
+good enough to present / screen-share.
+
+Never touched: this terminal and its ancestors (kitty, tmux and the agents in it), Alfred, AeroSpace, Hammerspoon,
+Karabiner, Superkey, Finicky, Finder, Dock, Intune, the app that was in front when you pressed the hotkey, the
+presenting apps (PowerPoint, Keynote, Preview, Acrobat, Zoom, Teams, Webex), anything owned by root, and macOS's own
+agents (except the photo/media analysis ones, which are paused, not killed). Extra apps to keep: one bundle id or
+name per line in ~/.config/present-prep/keep, or PRESENT_PREP_KEEP="id,name,…".
+
+How each item is stopped: apps are asked to quit (save dialogs appear; ones still open after 10 s are reported),
+colima VMs get `colima stop`, the media analysis agents are paused (SIGSTOP), other processes get SIGTERM. What was
+quit / paused / changed is recorded in ~/.local/state/present-prep/state.json; `present-prep restore` reopens the apps
+(in the background), resumes the paused ones, starts colima and puts Low Power Mode / Spotlight back. Killed
+background processes are not restarted. iCloud Private Relay cannot be switched by a script: its Settings pane is
+opened for you (turn it off there, or "Limit IP address tracking" in the Wi-Fi network's details).
+
+Usage: present-prep toggle       presentation mode on (= --all) / off (= restore), whichever it isn't (⌃⌥⌘P, Alfred present)
+       present-prep              checklist (space toggles, a all, n none, ↩ apply, s skip to the network test, q quit)
+       present-prep --all        stop everything in the background that may slow you down, after one y/N
+       present-prep net          the network test only (net --web: speed.cloudflare.com in the browser)
+       present-prep restore      undo: reopen / resume / turn back on what the last run(s) stopped
+       present-prep window [toggle|--all|net|restore]   the same in a floating kitty window, keeping the app in
+                                 front (⌃⌥⌘P = window toggle; Alfred present (toggle), presentpick (checklist),
+                                 presentnet, presentoff)
+Shortcuts named "present-prep on" / "present-prep off" (Shortcuts.app) run when the mode turns on / off, e.g. to
+turn a Do Not Disturb Focus on and off (macOS has no command for Focus).
+Options: --dry-run (show, do nothing)  --no-net (skip the network test)  --keep ID_OR_NAME (repeatable)
+         --wait (wait for a key at the end; the window uses it)
+"""
+import ctypes
+import curses
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".local/state/present-prep/state.json")
+KEEP_FILE = os.path.join(HOME, ".config/present-prep/keep")
+KITTY = "/Applications/kitty.app/Contents/MacOS/kitty"
+PATH_EXTRA = f"{HOME}/bin:{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+os.environ["PATH"] = PATH_EXTRA + ":" + os.environ.get("PATH", "")
+
+# never touched: the desktop plumbing and the apps you present with
+INFRA = {"net.kovidgoyal.kitty", "com.runningwithcrayons.Alfred", "com.runningwithcrayons.Alfred-Preferences",
+         "bobko.aerospace", "org.hammerspoon.Hammerspoon", "org.pqrs.Karabiner-Menu", "org.pqrs.Karabiner-NotificationWindow",
+         "org.pqrs.Karabiner-Elements.Settings", "com.knollsoft.Superkey", "se.johnste.finicky", "com.apple.finder",
+         "com.apple.dock", "com.apple.systemuiserver", "com.apple.controlcenter", "com.apple.loginwindow",
+         "com.microsoft.intuneMDMAgent", "com.microsoft.CompanyPortalMac", "com.apple.Terminal",
+         "com.yasser.safari-here", "com.yasser.edge-here", "com.pais.handy", "com.zscaler.zscaler"}
+PRESENTING = {"com.microsoft.Powerpoint", "com.apple.iWork.Keynote", "com.apple.Preview", "com.adobe.Reader",
+              "com.adobe.Acrobat.Pro", "us.zoom.xos", "com.microsoft.teams2", "com.microsoft.teams",
+              "com.cisco.webexmeetingsapp", "Cisco-Systems.Spark"}
+KEEP_NAMES = {"kitty", "tmux", "alfred", "aerospace", "hammerspoon", "karabiner-menu", "karabiner-elements", "superkey",
+              "finicky", "finder", "dock", "loginwindow", "windowserver", "systemuiserver", "controlcenter",
+              "intunemdmagent", "zscaler", "zscalerservice", "zscalertunnel", "zsh", "bash", "fish", "login", "sshd", "ssh-agent", "present-prep", "python3"}
+# background apps/tools that are always worth stopping before a talk (ticked even when idle right now)
+HOG_BUNDLE_PREFIXES = ("com.box.", "com.microsoft.OneDrive", "com.getdropbox.", "com.google.drivefs", "com.docker.",
+                       "com.electron.ollama", "com.utmapp.", "com.parallels.", "com.adobe.acc", "com.adobe.AdobeCreativeCloud",
+                       "com.valvesoftware.steam", "com.backblaze.", "ai.elementlabs.lmstudio", "org.m0k.transmission",
+                       "org.qbittorrent.", "com.microsoft.SyncReporter", "com.microsoft.autoupdate")
+HOG_EXES = {"colima", "limactl", "ollama", "rsync", "rclone"}
+# macOS agents that may hog CPU; paused (SIGSTOP) rather than killed, since launchd would restart them
+PAUSABLE = {"photoanalysisd", "mediaanalysisd", "photolibraryd", "mediaanalysisd-access", "VTDecoderXPCService"}
+SYSTEM_PREFIXES = ("/System/", "/usr/", "/sbin/", "/bin/", "/Library/Apple/", "/private/", "/Library/Intune/")
+SPOTLIGHT = {"mds", "mds_stores", "mdworker_shared", "mdworker", "mdsync"}
+
+HEAVY_CPU, HEAVY_MEM, HEAVY_GPU = 10.0, 1024.0, 10.0   # %, MB, %
+LIST_CPU, LIST_MEM, LIST_GPU = 3.0, 300.0, 3.0
+
+C = {"b": "\033[1m", "d": "\033[2m", "r": "\033[31m", "g": "\033[32m", "y": "\033[33m", "c": "\033[36m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+OK, WARN, BAD = f"{C['g']}✓{C['0']}", f"{C['y']}⚠{C['0']}", f"{C['r']}✗{C['0']}"
+
+
+def sh(cmd, timeout=30, **kw):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+        return subprocess.CompletedProcess(cmd, 124, "", str(e))
+
+
+def fmt_mem(mb):
+    return f"{mb / 1024:.1f}G" if mb >= 1024 else f"{mb:.0f}M"
+
+
+# ---------------------------------------------------------------- sampling
+
+def gpu_times():
+    """pid -> accumulated GPU ns (Apple GPU user clients). Empty when ioreg doesn't expose it."""
+    out = sh(["ioreg", "-r", "-d1", "-c", "AGXDeviceUserClient", "-l"], timeout=10).stdout
+    res = defaultdict(int)
+    for block in re.split(r"\n(?=\s*\+-o )", out):
+        m = re.search(r'"IOUserClientCreator" = "pid (\d+)', block)
+        if m:
+            res[int(m.group(1))] += sum(int(x) for x in re.findall(r'"accumulatedGPUTime"=(\d+)', block))
+    return res
+
+
+def parse_mem(s):
+    m = re.match(r"([\d.]+)([BKMGT]?)", s)
+    if not m:
+        return 0.0
+    return float(m.group(1)) * {"B": 1 / 1048576, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1048576, "": 1 / 1048576}[m.group(2)]
+
+
+def top_sample():
+    """pid -> (cpu %, memory MB, power) from top's second sample (1 s), so short-lived processes drop out."""
+    out = sh(["top", "-l", "2", "-s", "1", "-stats", "pid,cpu,mem,power"], timeout=20).stdout
+    rows, seen = {}, 0
+    for line in out.splitlines():
+        if line.startswith("PID"):
+            seen += 1
+            continue
+        if seen == 2:
+            f = line.split()
+            if len(f) >= 4 and f[0].isdigit():
+                try:
+                    rows[int(f[0])] = (float(f[1]), parse_mem(f[2]), float(f[3]))
+                except ValueError:
+                    pass
+    return rows
+
+
+def ps_table():
+    """pid -> (ppid, uid, exe path)"""
+    res = {}
+    for line in sh(["ps", "-Axo", "pid=,ppid=,uid=,comm="]).stdout.splitlines():
+        f = line.split(None, 3)
+        if len(f) == 4 and f[0].isdigit():
+            res[int(f[0])] = (int(f[1]), int(f[2]), f[3])
+    return res
+
+
+def gui_apps():
+    """pid -> {name, bid, path, fg} of the running apps: Dock apps (fg, lsappinfo type Foreground) and menu-bar /
+    background ones (Box, OneDrive, …), which quit the same way."""
+    apps, cur = {}, {}
+    for line in sh(["lsappinfo", "list"]).stdout.splitlines():
+        if re.match(r"\s*\d+\) \"", line):
+            if cur.get("bid") and cur.get("pid"):
+                apps[cur["pid"]] = cur
+            cur = {"name": re.match(r'\s*\d+\) "(.*?)"', line).group(1)}
+        elif "bundleID=" in line:
+            m = re.search(r'bundleID="([^"]*)"', line)
+            cur["bid"] = m.group(1) if m else ""
+        elif "bundle path=" in line:
+            m = re.search(r'bundle path="([^"]*)"', line)
+            cur["path"] = m.group(1) if m else ""
+        elif re.match(r"\s*pid = \d+", line):
+            cur["pid"] = int(re.match(r"\s*pid = (\d+)", line).group(1))
+            cur["fg"] = 'type="Foreground"' in line
+    if cur.get("bid") and cur.get("pid"):
+        apps[cur["pid"]] = cur
+    return apps
+
+
+def frontmost_bid():
+    asn = sh(["lsappinfo", "front"]).stdout.strip()
+    m = re.search(r'"CFBundleIdentifier"="([^"]*)"', sh(["lsappinfo", "info", "-only", "bundleid", asn]).stdout) if asn else None
+    return m.group(1) if m else ""
+
+
+try:
+    _resp = ctypes.CDLL(None).responsibility_get_pid_responsible_for_pid
+    _resp.restype, _resp.argtypes = ctypes.c_int, [ctypes.c_int]
+except (AttributeError, OSError):
+    _resp = None
+
+
+def responsible(pid):
+    if _resp is None:
+        return pid
+    try:
+        r = _resp(pid)
+    except Exception:
+        return pid
+    return r if r > 0 else pid
+
+
+def app_of_path(path):
+    """outermost X.app in an executable path -> (name, bundle id)"""
+    m = re.match(r"(.*?/([^/]+)\.app)/", path)
+    if not m:
+        return None, ""
+    bid = ""
+    try:
+        import plistlib
+        with open(os.path.join(m.group(1), "Contents/Info.plist"), "rb") as f:
+            bid = plistlib.load(f).get("CFBundleIdentifier", "")
+    except Exception:
+        pass
+    return m.group(2), bid
+
+
+def ancestors(ps, pid):
+    res = set()
+    while pid > 1 and pid not in res:
+        res.add(pid)
+        pid = ps.get(pid, (0,))[0]
+    return res
+
+
+# ---------------------------------------------------------------- system state
+
+def pmset_lowpower():
+    """(key, value) of Low Power Mode: newer macOS 'powermode' (1 = low power), older 'lowpowermode'."""
+    out = sh(["pmset", "-g"]).stdout
+    for key in ("lowpowermode", "powermode"):
+        m = re.search(rf"^\s*{key}\s+(\d+)", out, re.M)
+        if m:
+            return key, int(m.group(1))
+    return None, 0
+
+
+def wifi_info():
+    out = sh(["system_profiler", "-json", "SPAirPortDataType"], timeout=15).stdout
+    try:
+        for iface in json.loads(out)["SPAirPortDataType"][0].get("spairport_airport_interfaces", []):
+            cur = iface.get("spairport_current_network_information")
+            if cur:
+                return cur
+    except Exception:
+        pass
+    return None
+
+
+def checks():
+    """(warnings, fixes): warnings are (level, text); fixes are checklist items."""
+    warn, fixes = [], []
+    batt = sh(["pmset", "-g", "batt"]).stdout
+    m = re.search(r"(\d+)%; (\w+)", batt)
+    if m and "Battery Power" in batt:
+        pct = int(m.group(1))
+        warn.append((BAD if pct < 30 else WARN, f"on battery ({pct}%): plug in the charger (macOS slows down on low battery)"))
+    therm = sh(["pmset", "-g", "therm"]).stdout
+    m = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", therm)
+    if m and int(m.group(1)) < 100:
+        warn.append((BAD, f"the CPU is thermally limited to {m.group(1)}%: let it cool, close heavy apps"))
+    key, val = pmset_lowpower()
+    if key and val == 1:
+        fixes.append(item("fix:lowpower", "fix", "Turn off Low Power Mode", "sudo pmset -a " + key + " 0", True,
+                          restore={"lowpower": key}))
+    lvl = sh(["sysctl", "-n", "kern.memorystatus_level"]).stdout.strip()
+    if lvl.isdigit() and int(lvl) < 20:
+        warn.append((BAD if int(lvl) < 10 else WARN, f"memory pressure: only {lvl}% free; quit the big apps below"))
+    m = re.search(r"used = ([\d.]+)M", sh(["sysctl", "-n", "vm.swapusage"]).stdout)
+    if m and float(m.group(1)) > 4096:
+        warn.append((WARN, f"{float(m.group(1)) / 1024:.1f} GB swapped out: apps may stutter when switching to them"))
+    try:
+        free = shutil.disk_usage(HOME).free / 1e9
+        if free < 10:
+            warn.append((BAD if free < 3 else WARN, f"only {free:.1f} GB free on the disk"))
+    except OSError:
+        pass
+    if re.search(r"\bRunning = 1;", sh(["tmutil", "status"]).stdout):
+        fixes.append(item("fix:tm", "fix", "Stop the running Time Machine backup", "tmutil stopbackup (it runs again on schedule)", True))
+    vpns = [re.search(r'"([^"]+)"', l).group(1) for l in sh(["scutil", "--nc", "list"]).stdout.splitlines()
+            if "(Connected)" in l and re.search(r'"([^"]+)"', l)]
+    if vpns:
+        warn.append((WARN, "VPN connected (" + ", ".join(vpns) + "): it adds latency; disconnect if you don't need it"))
+    fixes.append(item("fix:relay", "fix", "iCloud Private Relay: open its settings to turn it off",
+                      "can't be switched by a script; also Wi-Fi > Details > Limit IP address tracking", True))
+    return warn, fixes
+
+
+def wifi_warnings(cur):
+    res = []
+    if not cur:
+        return res
+    ch = cur.get("spairport_network_channel", "")
+    if "2GHz" in ch:
+        res.append((WARN, f"Wi-Fi on 2.4 GHz (channel {ch}): slower and more crowded; use a 5 GHz network or cable if you can"))
+    m = re.search(r"(-?\d+) dBm / (-?\d+) dBm", cur.get("spairport_signal_noise", ""))
+    if m:
+        rssi, noise = int(m.group(1)), int(m.group(2))
+        if rssi < -75 or rssi - noise < 20:
+            res.append((BAD, f"weak Wi-Fi signal ({rssi} dBm, SNR {rssi - noise} dB): move closer to the access point"))
+        elif rssi < -67 or rssi - noise < 25:
+            res.append((WARN, f"Wi-Fi signal only fair ({rssi} dBm, SNR {rssi - noise} dB)"))
+    return res
+
+
+# ---------------------------------------------------------------- items
+
+def item(key, kind, title, detail, checked, **kw):
+    d = {"key": key, "kind": kind, "title": title, "detail": detail, "checked": checked}
+    d.update(kw)
+    return d
+
+
+def load_keep(extra):
+    keep = set(x.lower() for x in extra)
+    keep |= set(x.strip().lower() for x in os.environ.get("PRESENT_PREP_KEEP", "").split(",") if x.strip())
+    try:
+        with open(KEEP_FILE) as f:
+            keep |= set(l.strip().lower() for l in f if l.strip() and not l.startswith("#"))
+    except OSError:
+        pass
+    return keep
+
+
+def scan(keep_extra, front):
+    """-> (items, kept, system, warnings)"""
+    res = {}
+    wifi_t = threading.Thread(target=lambda: res.__setitem__("wifi", wifi_info()))
+    wifi_t.start()
+    g0, t0 = gpu_times(), time.time()
+    top = top_sample()
+    g1, dt = gpu_times(), time.time() - t0
+    ps, apps = ps_table(), gui_apps()
+    warn, fixes = checks()
+    me, mine = os.getuid(), ancestors(ps, os.getpid())
+    keep = load_keep(keep_extra)
+    if front:
+        keep.add(front.lower())
+
+    groups = defaultdict(lambda: {"cpu": 0.0, "mem": 0.0, "gpu": 0.0, "pids": []})
+    for pid, (cpu, mem, _power) in top.items():
+        if pid not in ps:
+            continue
+        r = responsible(pid)
+        if r not in ps:
+            r = pid
+        # one row per app bundle: an app's helpers, login items and menu-bar agents (Box Helper, Box Local Com
+        # Server, …) are summed into it even when macOS makes them responsible for themselves
+        m = re.match(r"(/Applications/.*?\.app|%s/Applications/.*?\.app)/" % re.escape(HOME), ps[r][2])
+        g = groups[m.group(1) if m else r]
+        g.setdefault("reps", []).append(r)
+        g["cpu"] += cpu
+        g["mem"] += mem
+        g["pids"].append(pid)
+        if pid in g1 and dt > 0:
+            g["gpu"] += max(0, g1[pid] - g0.get(pid, g1[pid])) / (dt * 1e9) * 100
+    grouped = {p for g in groups.values() for p in g["pids"]}
+    for pid, a in apps.items():   # idle Dock apps too, so they can be quit
+        if a.get("fg") and pid in ps and pid not in grouped:
+            groups[pid]["pids"].append(pid)
+            groups[pid]["reps"] = [pid]
+
+    items, kept, system = [], [], []
+    spot_cpu = 0.0
+    for key, g in groups.items():
+        # the representative: the group's registered app (Dock first), else its first responsible process
+        cands = [p for p in g["reps"] + g["pids"] if p in apps]
+        r = min(cands, key=lambda p: not apps[p].get("fg")) if cands else g["reps"][0]
+        _ppid, uid, exe = ps[r]
+        app = apps.get(r)
+        name, bid = (app["name"], app.get("bid", "")) if app else app_of_path(exe)
+        name = name or os.path.basename(exe)
+        base = os.path.basename(exe)
+        load = f"cpu {g['cpu']:4.0f}%  mem {fmt_mem(g['mem']):>6}" + (f"  gpu {g['gpu']:3.0f}%" if g["gpu"] >= 1 else "")
+        heavy = g["cpu"] >= HEAVY_CPU or g["mem"] >= HEAVY_MEM or g["gpu"] >= HEAVY_GPU
+        listed = g["cpu"] >= LIST_CPU or g["mem"] >= LIST_MEM or g["gpu"] >= LIST_GPU
+        hog = bid.startswith(HOG_BUNDLE_PREFIXES) or base in HOG_EXES
+        if base in SPOTLIGHT:
+            spot_cpu += g["cpu"]
+        protected = (bool(set(g["pids"]) & mine) or bid in INFRA or bid in PRESENTING or bid.lower() in keep
+                     or name.lower() in keep or name.lower() in KEEP_NAMES or base.lower() in KEEP_NAMES)
+        if protected:
+            if listed:
+                kept.append((name, load))
+            continue
+        if uid != me:
+            if listed:
+                system.append((name, load))
+            continue
+        if base in PAUSABLE:
+            if listed:
+                items.append(item(f"pause:{r}", "pause", name, load, heavy, pids=g["pids"], exe=exe, cpu=g["cpu"]))
+            continue
+        if not app and exe.startswith(SYSTEM_PREFIXES):
+            if listed:
+                system.append((name, load))
+            continue
+        if app and not app.get("fg") and not (heavy or hog):   # menu-bar utilities (Thaw, …): only when heavy
+            continue
+        if not (listed or (app and app.get("fg")) or hog):
+            continue
+        if base in ("colima", "limactl") or os.path.basename(ps[r][2]) == "colima":
+            items.append(item(f"colima:{r}", "colima", "colima (Docker VM)", load, True, exe=exe, cpu=g["cpu"]))
+        elif app and bid:
+            items.append(item(f"app:{bid}", "app", name, load, heavy or hog, bid=bid, pids=g["pids"], cpu=g["cpu"], mem=g["mem"]))
+        else:
+            items.append(item(f"proc:{r}", "proc", name, load, heavy or hog, cpu=g["cpu"],
+                              procs=[[p, ps[p][2]] for p in g["pids"] if ps[p][1] == me]))
+    if spot_cpu >= 15:
+        fixes.append(item("fix:spotlight", "fix", "Pause Spotlight indexing", f"mds using {spot_cpu:.0f}% cpu; sudo mdutil -a -i off",
+                          True, restore={"spotlight": True}))
+    # one row per sync / background vendor (Box, Box Edit, Box Helper, Box Tools → "Box"), quitting all of them
+    merged, by_prefix = [], {}
+    for it in items:
+        pre = next((x for x in HOG_BUNDLE_PREFIXES if it.get("bid", "").startswith(x)), None) if it["kind"] == "app" else None
+        if pre is None:
+            merged.append(it)
+        elif pre in by_prefix:
+            m = by_prefix[pre]
+            m["bids"].append(it["bid"])
+            m["cpu"] += it["cpu"]
+            m["mem"] += it["mem"]
+            if len(it["title"]) < len(m["name"]):
+                m["name"] = it["title"]
+        else:
+            it.update(bids=[it["bid"]], name=it["title"])
+            by_prefix[pre] = it
+            merged.append(it)
+    for m in by_prefix.values():
+        n = len(m["bids"])
+        m["title"] = m["name"] + (f" ({n} apps)" if n > 1 else "")
+        m["detail"] = f"cpu {m['cpu']:4.0f}%  mem {fmt_mem(m['mem']):>6}"
+    items = merged
+    items.sort(key=lambda i: (not i["checked"], -i.get("cpu", 0)))
+    wifi_t.join(timeout=15)
+    warn += wifi_warnings(res.get("wifi"))
+    return fixes + items, sorted(kept, key=lambda k: k[0].lower()), system, warn
+
+
+# ---------------------------------------------------------------- checklist UI
+
+KIND_LABEL = {"fix": "fix ", "app": "quit", "proc": "kill", "pause": "pause", "colima": "stop"}
+
+
+def checklist(items, warn, kept, system):
+    def ui(scr):
+        curses.curs_set(0)
+        curses.use_default_colors()
+        for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN), 1):
+            curses.init_pair(i, c, -1)
+        pos, off = 0, 0
+        while True:
+            scr.erase()
+            h, w = scr.getmaxyx()
+            put = lambda y, x, s, a=0: scr.addnstr(y, x, s, max(0, w - x - 1), a) if 0 <= y < h else None
+            put(0, 0, "present-prep: tick what to stop", curses.A_BOLD)
+            put(1, 0, "space toggle  a all  n none  ↩ apply  s skip to the network test  q quit", curses.A_DIM)
+            y = 2
+            for lvl, text in warn:
+                put(y, 0, ("✗ " if lvl == BAD else "⚠ ") + text, curses.color_pair(3 if lvl == BAD else 2))
+                y += 1
+            footer = []
+            if kept:
+                footer.append("kept: " + " · ".join(f"{n} ({l.split('  mem')[0].replace('cpu ', '').strip()})" for n, l in kept[:8]))
+            if system:
+                footer.append("system (left alone): " + " · ".join(f"{n} ({l.split('  mem')[0].replace('cpu ', '').strip()})" for n, l in system[:6]))
+            top_y = y + 1
+            rows = max(1, h - top_y - len(footer) - 1)
+            if pos < off:
+                off = pos
+            elif pos >= off + rows:
+                off = pos - rows + 1
+            for k, it in enumerate(items[off:off + rows]):
+                i = off + k
+                attr = curses.A_REVERSE if i == pos else 0
+                line = f"[{'x' if it['checked'] else ' '}] {KIND_LABEL[it['kind']]:5} {it['title'][:44]:44}  {it['detail']}"
+                put(top_y + k, 0, line, attr | (curses.color_pair(4) if it["kind"] == "fix" else 0))
+            if not items:
+                put(top_y, 0, "nothing to stop", curses.A_DIM)
+            for k, f in enumerate(footer):
+                put(h - len(footer) + k, 0, f, curses.A_DIM)
+            scr.refresh()
+            ch = scr.getch()
+            if ch in (ord("q"), 27):
+                return None
+            if ch == ord("s"):
+                return []
+            if ch in (10, 13, curses.KEY_ENTER):
+                return [it for it in items if it["checked"]]
+            if ch in (curses.KEY_DOWN, ord("j"), 14) and items:
+                pos = min(pos + 1, len(items) - 1)
+            elif ch in (curses.KEY_UP, ord("k"), 16):
+                pos = max(pos - 1, 0)
+            elif ch == ord(" ") and items:
+                items[pos]["checked"] = not items[pos]["checked"]
+                pos = min(pos + 1, len(items) - 1)
+            elif ch == ord("a"):
+                for it in items:
+                    it["checked"] = True
+            elif ch == ord("n"):
+                for it in items:
+                    it["checked"] = False
+    return curses.wrapper(ui)
+
+
+# ---------------------------------------------------------------- actions
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        json.dump(st, f, indent=1)
+
+
+def same_exe(pid, exe):
+    out = sh(["ps", "-o", "comm=", "-p", str(pid)]).stdout.strip()
+    return out == exe
+
+
+def apply(selected, dry):
+    if not selected:
+        return
+    st = load_state()
+    quitting = []
+    for it in selected:
+        kind, title = it["kind"], it["title"]
+        if dry:
+            print(f"  would {KIND_LABEL[kind].strip()}: {title}")
+            continue
+        if kind == "app":
+            for bid in it.get("bids", [it["bid"]]):
+                p = subprocess.Popen(["osascript", "-e", f'tell application id "{bid}" to quit'],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                quitting.append((dict(it, bid=bid, title=it["title"] if bid == it["bid"] else bid), p))
+        elif kind == "proc":
+            n = 0
+            for pid, exe in it["procs"]:
+                if same_exe(pid, exe):   # still the same program (pids get reused)
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        n += 1
+                    except OSError:
+                        pass
+            print(f"  {OK if n else WARN} {title}: {'terminated' if n else 'already gone'}")
+        elif kind == "pause":
+            done = []
+            for pid in it["pids"]:
+                try:
+                    os.kill(pid, signal.SIGSTOP)
+                    done.append(pid)
+                except OSError:
+                    pass
+            st.setdefault("paused", []).extend([[p, it["exe"]] for p in done])
+            print(f"  {OK if done else WARN} {title}: {'paused (restore resumes it)' if done else 'already gone'}")
+        elif kind == "colima":
+            r = sh([it["exe"] if os.path.basename(it["exe"]) == "colima" else "colima", "stop"], timeout=120)
+            if r.returncode == 0:
+                st["colima"] = True
+            print(f"  {OK if r.returncode == 0 else BAD} colima: {'stopped' if r.returncode == 0 else (r.stderr.strip().splitlines() or ['stop failed'])[-1]}")
+        elif kind == "fix":
+            fix(it, st)
+    if quitting:
+        deadline = time.time() + 10
+        for it, p in quitting:
+            try:
+                p.wait(timeout=max(0.1, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                pass
+        time.sleep(1)
+        running = {a.get("bid") for a in gui_apps().values()}
+        for it, p in quitting:
+            if p.poll() is None:
+                p.kill()
+            if it["bid"] in running:
+                print(f"  {WARN} {it['title']}: still open (a save dialog? answer it, or quit it yourself)")
+            else:
+                print(f"  {OK} {it['title']}: quit")
+                if it["bid"] not in st.setdefault("apps", []):
+                    st["apps"].append(it["bid"])
+    if not dry:
+        save_state(st)
+
+
+def fix(it, st):
+    k = it["key"]
+    if k == "fix:tm":
+        r = sh(["tmutil", "stopbackup"])
+        print(f"  {OK if r.returncode == 0 else BAD} Time Machine backup {'stopped' if r.returncode == 0 else 'not stopped: ' + r.stderr.strip()}")
+    elif k == "fix:lowpower":
+        key = it["restore"]["lowpower"]
+        print("  Low Power Mode needs your password (sudo):")
+        r = subprocess.run(["sudo", "pmset", "-a", key, "0"])
+        if r.returncode == 0:
+            st["lowpower"] = key
+        print(f"  {OK if r.returncode == 0 else BAD} Low Power Mode {'off' if r.returncode == 0 else 'unchanged'}")
+    elif k == "fix:spotlight":
+        print("  Spotlight indexing needs your password (sudo):")
+        r = subprocess.run(["sudo", "mdutil", "-a", "-i", "off"], stdout=subprocess.DEVNULL)
+        if r.returncode == 0:
+            st["spotlight"] = True
+        print(f"  {OK if r.returncode == 0 else BAD} Spotlight indexing {'paused' if r.returncode == 0 else 'unchanged'}")
+    elif k == "fix:relay":
+        sh(["open", "x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings:icloud"])
+        print(f"  {WARN} iCloud Private Relay: Settings opened (iCloud > Private Relay); turn it off there")
+
+
+def shortcut(name, dry):
+    """Run the user's Shortcut NAME if it exists (e.g. "present-prep on" turning on a Do Not Disturb Focus)."""
+    if name in sh(["shortcuts", "list"], timeout=10).stdout.splitlines():
+        print(f"  Shortcut \"{name}\"")
+        if not dry:
+            sh(["shortcuts", "run", name], timeout=30)
+
+
+def mode_on(dry):
+    """Mark presentation mode on (so `toggle` turns it off next) and run the "present-prep on" Shortcut."""
+    shortcut("present-prep on", dry)
+    if not dry:
+        st = load_state()
+        st["active"] = True
+        save_state(st)
+
+
+def restore(dry):
+    st = load_state()
+    if not st:
+        print("nothing to restore")
+        return
+    shortcut("present-prep off", dry)
+    for bid in st.get("apps", []):
+        print(f"  reopen {bid}")
+        if not dry:
+            sh(["open", "-g", "-j", "-b", bid])
+    for pid, exe in st.get("paused", []):
+        if same_exe(pid, exe):
+            print(f"  resume {os.path.basename(exe)} ({pid})")
+            if not dry:
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except OSError:
+                    pass
+    if st.get("colima"):
+        print("  colima start (in the background)")
+        if not dry:
+            # colima-auto start (dotfiles) keeps its auto-stop when unused; plain colima elsewhere
+            cmd = ["colima-auto", "start"] if shutil.which("colima-auto") else ["colima", "start"]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    if st.get("lowpower"):
+        print("  Low Power Mode back on (sudo)")
+        if not dry:
+            subprocess.run(["sudo", "pmset", "-a", st["lowpower"], "1"])
+    if st.get("spotlight"):
+        print("  Spotlight indexing back on (sudo)")
+        if not dry:
+            subprocess.run(["sudo", "mdutil", "-a", "-i", "on"], stdout=subprocess.DEVNULL)
+    print("  (iCloud Private Relay: turn it back on in Settings if you want it)")
+    if not dry:
+        os.remove(STATE)
+
+
+# ---------------------------------------------------------------- network
+
+def ping(host, n=30):
+    r = sh(["ping", "-c", str(n), "-i", "0.2", "-t", str(int(n * 0.2) + 5), host], timeout=n * 0.2 + 15)
+    loss = re.search(r"([\d.]+)% packet loss", r.stdout)
+    rtt = re.search(r"= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms", r.stdout)
+    return (float(loss.group(1)) if loss else 100.0,
+            float(rtt.group(2)) if rtt else None, float(rtt.group(4)) if rtt else None)
+
+
+# curl fallbacks when networkQuality fails; proxies like Zscaler block some speed-test sites (fast.com, …), so try several
+DOWN_URLS = ["https://speed.cloudflare.com/__down?bytes=25000000", "https://proof.ovh.net/files/10Mb.dat",
+             "http://speedtest.tele2.net/10MB.zip", "https://ash-speed.hetzner.com/100MB.bin"]
+UP_URLS = ["https://speed.cloudflare.com/__up", "http://speedtest.tele2.net/upload.php"]
+
+
+def curl_rate(args, url):
+    r = sh(["curl", "-s", "-o", "/dev/null", "-m", "10", "-w", "%{http_code} %{speed_download} %{speed_upload}"] + args + [url],
+           timeout=20)
+    try:
+        code, dn, up = r.stdout.split()
+        return (float(dn) if args == [] else float(up)) * 8 / 1e6 if code.startswith(("2", "3")) else 0.0
+    except ValueError:
+        return 0.0
+
+
+def speed():
+    """{down, up (Mbps), rpm, rtt (ms), iface, source} or None. networkQuality -s (sequential: the parallel default
+    times out through Zscaler), else curl against the first mirror that answers."""
+    r = sh(["networkQuality", "-s", "-c", "-M", "20"], timeout=70)
+    try:
+        d = json.loads(r.stdout)
+        if d.get("dl_throughput"):
+            rpms = [v for v in (d.get("responsiveness"), d.get("dl_responsiveness"), d.get("ul_responsiveness"))
+                    if isinstance(v, (int, float)) and v > 0]
+            return {"down": d["dl_throughput"] / 1e6, "up": d.get("ul_throughput", 0) / 1e6,
+                    "rpm": min(rpms) if rpms else None, "rtt": d.get("base_rtt"), "iface": d.get("interface_name", ""),
+                    "source": "networkQuality -s"}
+    except (ValueError, TypeError):
+        pass
+    down = next(((v, u) for u in DOWN_URLS for v in [curl_rate([], u)] if v > 0), (0.0, ""))
+    blob = os.path.join(os.path.dirname(STATE), "upload.bin")
+    os.makedirs(os.path.dirname(blob), exist_ok=True)
+    with open(blob, "wb") as f:
+        f.write(b"\0" * 8_000_000)
+    up = next(((v, u) for u in UP_URLS for v in [curl_rate(["--data-binary", "@" + blob], u)] if v > 0), (0.0, ""))
+    os.remove(blob)
+    if down[0] <= 0 and up[0] <= 0:
+        return None
+    hosts = sorted({re.sub(r"^\w+://([^/]+).*", r"\1", u) for u in (down[1], up[1]) if u})
+    return {"down": down[0], "up": up[0], "rpm": None, "rtt": None, "iface": "", "source": "curl " + ", ".join(hosts)}
+
+
+CF = "https://speed.cloudflare.com/__down?bytes="
+
+
+def cloudflare():
+    """speed.cloudflare.com from the command line (it answers through Zscaler): HTTP latency + jitter (10 small
+    requests), download speed (5 MB), and Cloudflare's own TCP counters for that connection (server-timing cfL4:
+    packets sent / retransmitted = real packet loss on the path, also where proxies block ping). None if unreachable."""
+    lat = []
+    for _ in range(10):
+        r = sh(["curl", "-s", "-o", "/dev/null", "-m", "5", "-w", "%{http_code} %{time_pretransfer} %{time_starttransfer}", CF + "0"],
+               timeout=8)
+        f = r.stdout.split()
+        if len(f) == 3 and f[0] == "200":
+            lat.append((float(f[2]) - float(f[1])) * 1000)
+    if not lat:
+        return None
+    # the big download and then a 0-byte request on the same connection, whose headers carry the counters
+    r = sh(["curl", "-s", "-m", "30", "-o", "/dev/null", "-w", "S %{speed_download}\n", CF + "5000000",
+            "--next", "-s", "-m", "5", "-D", "-", "-o", "/dev/null", CF + "0"], timeout=40)
+    res = {"lat": sum(lat) / len(lat), "jitter": sum(abs(a - b) for a, b in zip(lat, lat[1:])) / max(1, len(lat) - 1)}
+    m = re.search(r"^S ([\d.]+)", r.stdout, re.M)
+    res["down"] = float(m.group(1)) * 8 / 1e6 if m else 0.0
+    m = re.search(r"^colo: (\S+)", r.stdout, re.M | re.I)
+    res["colo"] = m.group(1) if m else ""
+    m = re.search(r"cfL4;desc=\"\?([^\"]*)", r.stdout)
+    if m:
+        kv = dict(x.split("=", 1) for x in m.group(1).split("&") if "=" in x)
+        try:
+            res["sent"], res["retrans"] = int(kv.get("sent", 0)), int(kv.get("retrans", 0))
+        except ValueError:
+            pass
+    return res
+
+
+def network_test(wifi=None):
+    print(f"\n{C['b']}Network{C['0']} (about 30 s)")
+    route = sh(["route", "-n", "get", "default"]).stdout
+    gw, iface = re.search(r"gateway: (\S+)", route), re.search(r"interface: (\S+)", route)
+    if not gw:
+        print(f"  {BAD} no default route: not connected to a network")
+        return
+    res = {}
+    ts = [threading.Thread(target=lambda: res.__setitem__("gw", ping(gw.group(1)))),
+          threading.Thread(target=lambda: res.__setitem__("net", ping("1.1.1.1")))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    verdict = []
+    gl, ga, gj = res["gw"]
+    nl, na, nj = res["net"]
+    where = f"{iface.group(1)} → {gw.group(1)}" if iface else gw.group(1)
+    if ga is None:
+        print(f"  {WARN} gateway ({where}) doesn't answer ping (some routers don't); skipping the local check")
+    else:
+        lvl = BAD if gl >= 10 else WARN if gl > 0 or ga > 30 or gj > 20 else OK
+        print(f"  {lvl} local network ({where}): loss {gl:.0f}%, latency {ga:.0f} ms, jitter {gj:.0f} ms")
+        if gl > 0:
+            verdict.append("packets are dropped on the local network (Wi-Fi): move closer, use 5 GHz or a cable")
+        elif ga > 30 or gj > 20:
+            verdict.append("the local network is slow / jittery (busy or weak Wi-Fi)")
+    if na is None:
+        print(f"  {BAD} internet (1.1.1.1): no reply ({nl:.0f}% loss)")
+        verdict.append("no internet connectivity (ping)")
+    else:
+        lvl = BAD if nl >= 10 or na > 300 else WARN if nl > 0 or na > 150 or nj > 30 else OK
+        print(f"  {lvl} internet (1.1.1.1): loss {nl:.0f}%, latency {na:.0f} ms, jitter {nj:.0f} ms")
+        if nl > 0 and (ga is None or gl == 0):
+            verdict.append("packets are dropped beyond your router (ISP / venue network)")
+        if na > 150 or nj > 30:
+            verdict.append("high latency or jitter to the internet: video may lag or freeze")
+    zscaler = bool(sh(["pgrep", "-x", "ZscalerTunnel"]).stdout.strip())
+    portal = sh(["curl", "-s", "-m", "6", "http://captive.apple.com/hotspot-detect.html"], timeout=10)
+    if "Success" not in portal.stdout:
+        if zscaler:
+            print(f"  {WARN} plain web check (captive.apple.com) fails: Zscaler may be blocking it, or a captive portal")
+        else:
+            print(f"  {BAD} web access fails (captive portal login page, firewall or proxy?)")
+            verdict.append("web traffic is blocked: log in to the network's portal page or switch network")
+    print(f"  {C['d']}speed test (networkQuality -s, about 20 s)…{C['0']}", flush=True)
+    s = speed()
+    if s is None:
+        print(f"  {BAD} speed test failed (networkQuality and the curl mirrors all got nothing"
+              + (": Zscaler may block them)" if zscaler else ")"))
+    else:
+        dn, up, rpm = s["down"], s["up"], s["rpm"]
+        lvl = BAD if dn < 5 or up < 2 else WARN if dn < 15 or up < 5 else OK
+        print(f"  {lvl} speed: down {dn:.1f} Mbps, up {up:.1f} Mbps" + (f", responsiveness {rpm:.0f} RPM" if rpm else "")
+              + (f", idle latency {s['rtt']:.0f} ms" if s.get("rtt") else "")
+              + (f" via {s['iface']}" if s.get("iface") else "") + f"  [{s['source']}]")
+        if zscaler and s.get("iface", "").startswith("utun"):
+            print(f"  {C['d']}  (through the Zscaler tunnel {s['iface']}: it adds latency, and it can't be turned off from here){C['0']}")
+        if s.get("rtt") and s["rtt"] > 200:
+            verdict.append(f"idle latency to Apple's test server is {s['rtt']:.0f} ms" + (" (Zscaler routing?)" if zscaler else ""))
+        if up < 2:
+            verdict.append("upload under 2 Mbps: screen sharing / HD video will struggle (turn your camera off)")
+        elif up < 5 or dn < 15:
+            verdict.append("bandwidth is modest: fine for slides, video may drop quality")
+        if rpm and rpm < 200:
+            print(f"  {WARN} low responsiveness: the connection lags under load (someone else using bandwidth?)")
+            verdict.append("latency rises under load (bufferbloat): avoid big uploads / syncs while presenting")
+    print(f"  {C['d']}speed.cloudflare.com (about 15 s)…{C['0']}", flush=True)
+    cf = cloudflare()
+    if cf is None:
+        print(f"  {WARN} speed.cloudflare.com unreachable")
+    else:
+        # the counters only mean something when the 0-byte request reused the download's connection
+        loss = 100.0 * cf["retrans"] / cf["sent"] if cf.get("sent", 0) >= 500 else None
+        lvl = BAD if (loss or 0) >= 2 or cf["lat"] > 300 else WARN if (loss or 0) >= 0.5 or cf["lat"] > 150 or cf["jitter"] > 30 else OK
+        print(f"  {lvl} Cloudflare{' ' + cf['colo'] if cf['colo'] else ''}: down {cf['down']:.1f} Mbps, "
+              f"latency {cf['lat']:.0f} ms, jitter {cf['jitter']:.0f} ms"
+              + (f", retransmitted {cf['retrans']} of {cf['sent']} packets ({loss:.1f}%)" if loss is not None else ""))
+        if loss is not None and loss >= 0.5:
+            verdict.append(f"{loss:.1f}% of TCP packets were retransmitted (Cloudflare's count): the path drops packets"
+                           + (" (counted between Zscaler and Cloudflare)" if zscaler else ""))
+        if cf["jitter"] > 30:
+            verdict.append(f"web latency jumps around ({cf['jitter']:.0f} ms jitter): video may stutter")
+    print(f"  {C['d']}full report in the browser: present-prep net --web (speed.cloudflare.com){C['0']}")
+    print()
+    if verdict:
+        print(f"{C['y']}{C['b']}Network: problems{C['0']}")
+        for v in verdict:
+            print(f"  - {v}")
+    else:
+        print(f"{C['g']}{C['b']}Network: good to present{C['0']}")
+
+
+# ---------------------------------------------------------------- main
+
+def window(args):
+    """present-prep in a floating kitty window (aerospace floats the title present-prep), keeping the front app."""
+    front = frontmost_bid()
+    cmd = [KITTY, "--title", "present-prep", "-o", "macos_quit_when_last_window_closed=yes", "-o", "remember_window_size=no",
+           "-o", "initial_window_width=130c", "-o", "initial_window_height=42c", "-o", "confirm_os_window_close=0",
+           "--directory", HOME, "/usr/bin/env", f"PATH={PATH_EXTRA}", os.path.realpath(__file__), "--wait"]
+    if front:
+        cmd += ["--keep", front]
+    subprocess.Popen(cmd + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def main(argv):
+    args, keep, dry, net, wait, mode = [], [], False, True, False, "check"
+    it = iter(argv)
+    for a in it:
+        if a == "--dry-run":
+            dry = True
+        elif a == "--no-net":
+            net = False
+        elif a == "--wait":
+            wait = True
+        elif a == "--keep":
+            keep.append(next(it, ""))
+        elif a in ("--all", "-a"):
+            mode = "all"
+        elif a == "--web":
+            subprocess.run(["open", "https://speed.cloudflare.com"])
+            return
+        elif a in ("net", "restore", "window", "toggle"):
+            mode = a
+            if a == "window":
+                window(list(it))
+                return
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return
+        else:
+            sys.exit(f"present-prep: unknown argument {a} (see --help)")
+    try:
+        if mode == "toggle":
+            # presentation / video-meeting mode on ⇄ off: on = close-all with one confirmation, off = restore
+            mode = "restore" if load_state().get("active") else "all"
+            print(f"{C['b']}Presentation mode {'OFF' if mode == 'restore' else 'ON'}{C['0']}")
+        if mode == "restore":
+            print(f"{C['b']}Restoring{C['0']}")
+            restore(dry)
+        elif mode == "net":
+            network_test()
+        else:
+            print("scanning (cpu / memory / gpu, 1 s)…", flush=True)
+            front = keep[0] if keep else frontmost_bid()
+            items, kept, system, warn = scan(keep, front)
+            if mode == "all":
+                for lvl, text in warn:
+                    print(f"{lvl} {text}")
+                chosen = [i for i in items if i["kind"] != "fix" or i["checked"]]
+                if not chosen:
+                    print("nothing running in the background to stop")
+                else:
+                    print(f"\n{C['b']}Will stop:{C['0']}")
+                    for i in chosen:
+                        print(f"  {KIND_LABEL[i['kind']]:5} {i['title'][:44]:44}  {i['detail']}")
+                    if kept:
+                        print(f"{C['d']}kept: {', '.join(n for n, _ in kept)}{C['0']}")
+                    ans = input(f"\nStop these {len(chosen)}? [y/N] ").strip().lower()
+                    if ans in ("y", "yes"):
+                        apply(chosen, dry)
+                    else:
+                        print("nothing stopped")
+                        return
+                mode_on(dry)
+            else:
+                selected = checklist(items, warn, kept, system)
+                if selected is None:
+                    return
+                for lvl, text in warn:
+                    print(f"{lvl} {text}")
+                if selected:
+                    print(f"\n{C['b']}Stopping{C['0']}")
+                    apply(selected, dry)
+                mode_on(dry)
+            if net:
+                network_test()
+            if load_state():
+                print(f"\n{C['d']}afterwards: ⌃⌥⌘P again / Alfred present (toggle off) or presentoff reopens / resumes what was stopped{C['0']}")
+    except KeyboardInterrupt:
+        print()
+    finally:
+        if wait:
+            try:
+                input(f"\n{C['d']}↩ to close{C['0']}")
+            except (EOFError, KeyboardInterrupt):
+                pass
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
