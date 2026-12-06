@@ -16,6 +16,8 @@
 # copy its text (OCR, Japanese too) / copy its ja ↔ en translation / show the translation in a floating panel),
 # `pypi TEXT` (search pypi.org in the browser), `colima` (→ `colima-auto up/stop/status`: the docker VM, which
 # `use colima` projects start on entry and `colima-auto watch` stops when unused),
+# `present` (⌃⌥⌘P → `present-prep window toggle`: presentation / video-meeting mode on ⇄ off), `presentpick` (its
+# checklist of cpu / memory / gpu hogs), `presentnet` (network check), `presentoff` (reopen what it stopped),
 # `dictate` (→ `koma-dictate`, the AeroSpace ⌃⌥⌘D: Alfred on Koma's `t` + Handy recording),
 # `ssh` (→ `sshto`: fuzzy-pick an ssh target, ↩ opens it in a new kitty tab, ⌥↩ in its own window),
 # `wm` (→ `wm-dash`: workmux dashboard in a centered, floating kitty window), `aero` (→ `aerospace-keys`: every AeroSpace
@@ -100,6 +102,10 @@ esac" \
     WF_JPSHOW="nohup '$bin/screen-translate' show >/dev/null 2>&1 &" \
     WF_PYPI="open \"https://pypi.org/search/?q=\$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote_plus(sys.argv[1]))' \"\$1\")\"" \
     WF_DICTATE="(sleep 0.3; '$bin/koma-dictate') >/dev/null 2>&1 &" \
+    WF_PRESENT="'$bin/present-prep' window toggle" \
+    WF_PRESENTPICK="'$bin/present-prep' window" \
+    WF_PRESENTNET="'$bin/present-prep' window net" \
+    WF_PRESENTOFF="'$bin/present-prep' window restore" \
     WF_COLIMA="out=\$('$bin/colima-auto' \"\$1\" 2>&1 | tail -4); osascript -e 'on run a' -e 'display notification (item 1 of a) with title \"colima\"' -e 'end run' \"\$out\"" \
     WF_FUZZY="'$bin/alfred-fuzzy'" \
     WF_RECENT="case \$act in
@@ -149,7 +155,7 @@ ids = ["4B1E6A10-0001-4C1D-9A51-7E2D0C3F0001", "4B1E6A10-0002-4C1D-9A51-7E2D0C3F
        "4B1E6A10-0003-4C1D-9A51-7E2D0C3F0003", "4B1E6A10-0004-4C1D-9A51-7E2D0C3F0004",
        "4B1E6A10-0005-4C1D-9A51-7E2D0C3F0005", "4B1E6A10-0006-4C1D-9A51-7E2D0C3F0006",
        "4B1E6A10-0007-4C1D-9A51-7E2D0C3F0007", "4B1E6A10-0008-4C1D-9A51-7E2D0C3F0008"]
-ids += [f"4B1E6A10-{i:04d}-4C1D-9A51-7E2D0C3F{i:04d}" for i in range(9, 55)]
+ids += [f"4B1E6A10-{i:04d}-4C1D-9A51-7E2D0C3F{i:04d}" for i in range(9, 63)]
 MENU = [("new", "New NEC project / activity / patent / paper / code project / talk (⌃⌥⌘N)", "new "),
         ("sendto", "Move Finder's selection (or save the Outlook email) to a project folder, ⌘ copy (⌃⌥⌘M)", "sendto "),
         ("sendtonew", "New project / activity / patent / paper / code / talk, and send Finder's selection (or the Outlook email) there", "sendtonew "),
@@ -169,12 +175,16 @@ MENU = [("new", "New NEC project / activity / patent / paper / code project / ta
         ("jpshow", "Snip a screen region, show its translation in a floating panel (⌃⌥⌘L)", "jpshow"),
         ("dictate", "Dictate a Koma task: Alfred `t` + Handy recording, ⌘Y stops, ↩ adds (⌃⌥⌘D)", "dictate"),
         ("pypi", "Search the Python Package Index", "pypi "),
+        ("present", "Presentation / video-meeting mode on ⇄ off: quit background hogs after one y/N + network test; off reopens them (⌃⌥⌘P)", "present"),
+        ("presentpick", "Presentation prep checklist: tick the cpu / memory / gpu hogs to stop, then the network test", "presentpick"),
+        ("presentnet", "Network check for a presentation: loss, latency, jitter, speed (networkQuality, Cloudflare)", "presentnet"),
+        ("presentoff", "Presentation mode off: reopen / resume what present stopped", "presentoff"),
         ("colima", "Docker VM: up (stays on) / stop / status; projects with `use colima` start it themselves", "colima "),
         ("alfredinstall", "Reinstall this workflow (restarts Alfred)", "alfredinstall")]
 plist = {
     "bundleid": "com.yasser.alfred-kitty",
     "name": "kitty: yazi / tmux / note / projects / new / sendto",
-    "description": "File actions: open folders in yazi, open files/folders in a tmux session (kitty); note TEXT: Markdown note in ~/temp, opened in nvim; proj: project folder in its tmux session (tmuxinator or claude); new: NEC project/activity/patent, paper, code, talk (+ Outlook email); sendto: move files (or the Outlook email) to a project folder; sendtonew: the same into a new one; dl/shot: latest download / CleanShot capture; lastdl: open the newest download; jpsnip/jptr/jpshow: snip a screen region → its text / translation; dictate: dictate a Koma task; wm: workmux dashboard; repo: GitHub repos of all gh accounts",
+    "description": "File actions: open folders in yazi, open files/folders in a tmux session (kitty); note TEXT: Markdown note in ~/temp, opened in nvim; proj: project folder in its tmux session (tmuxinator or claude); new: NEC project/activity/patent, paper, code, talk (+ Outlook email); sendto: move files (or the Outlook email) to a project folder; sendtonew: the same into a new one; dl/shot: latest download / CleanShot capture; lastdl: open the newest download; jpsnip/jptr/jpshow: snip a screen region → its text / translation; dictate: dictate a Koma task; present: presentation mode on/off; wm: workmux dashboard; repo: GitHub repos of all gh accounts",
     "createdby": "Yasser Mohammad",
     "readme": "Generated by ~/bin/alfred-kitty install (dotfiles: base/programs/bin/alfred-kitty); edits here are overwritten.",
     "webaddress": "", "version": "1.0", "disabled": False, "variablesdontexport": [],
@@ -205,7 +215,7 @@ plist = {
         script(ids[18], os.environ["WF_RECENT"]),
         keyword(ids[19], "alfredinstall", "Reinstall this workflow", "alfred-kitty install (restarts Alfred)", 2),
         script(ids[20], os.environ["WF_INSTALL"]),
-        listfilter(ids[21], "go", "alfred-kitty commands", "new, sendto, sendtonew, dl, lastdl, shot, proj, finder, term, ssh, note, wm, aero, repo, jpsnip, jptr, jpshow, dictate, pypi, colima, alfredinstall", MENU),
+        listfilter(ids[21], "go", "alfred-kitty commands", "new, sendto, sendtonew, dl, lastdl, shot, proj, finder, term, ssh, note, wm, aero, repo, jpsnip, jptr, jpshow, dictate, pypi, colima, present, presentpick, presentnet, presentoff, alfredinstall", MENU),
         script(ids[22], os.environ["WF_MENU"]),
         keyword(ids[23], "wm", "workmux dashboard", "In a centered, floating kitty window", 2),
         script(ids[24], os.environ["WF_DASH"]),
@@ -248,6 +258,14 @@ plist = {
                     ("stop", "Stop colima now", "stop"),
                     ("status", "Running? Which `use colima` projects are in use", "status")]),
         script(ids[53], os.environ["WF_COLIMA"]),
+        keyword(ids[54], "present", "Presentation mode on ⇄ off", "On: quit background hogs after one y/N, network test; off: reopen them (⌃⌥⌘P)", 2),
+        script(ids[55], os.environ["WF_PRESENT"]),
+        keyword(ids[56], "presentpick", "Presentation prep checklist", "Tick the cpu / memory / gpu hogs and slowness sources to stop, then a network test", 2),
+        script(ids[57], os.environ["WF_PRESENTPICK"]),
+        keyword(ids[58], "presentnet", "Network check for presenting", "Packet loss, latency, jitter, speed (networkQuality -s, speed.cloudflare.com)", 2),
+        script(ids[59], os.environ["WF_PRESENTNET"]),
+        keyword(ids[60], "presentoff", "Presentation mode off", "Reopen the apps / resume what present stopped", 2),
+        script(ids[61], os.environ["WF_PRESENTOFF"]),
     ],
     # ⌘↩ on a project: the "Open in tmux" script (kitty-tmux PATH, yazi)
     "connections": {ids[0]: [link(ids[1])], ids[2]: [link(ids[3])], ids[4]: [link(ids[5])],
@@ -263,7 +281,8 @@ plist = {
                     ids[34]: [link(ids[35]), link(ids[35], CMD)], ids[36]: [link(ids[37])], ids[38]: [link(ids[39])],
                     ids[40]: [link(ids[41])], ids[42]: [link(ids[43])], ids[44]: [link(ids[45])], ids[46]: [link(ids[47])],
                     ids[48]: [link(ids[49]), link(ids[49], OPT)], ids[50]: [link(ids[51])],
-                    ids[52]: [link(ids[53])]},
+                    ids[52]: [link(ids[53])], ids[54]: [link(ids[55])], ids[56]: [link(ids[57])],
+                    ids[58]: [link(ids[59])], ids[60]: [link(ids[61])]},
     "uidata": {ids[0]: {"xpos": 30, "ypos": 15}, ids[1]: {"xpos": 230, "ypos": 15},
                ids[2]: {"xpos": 30, "ypos": 150}, ids[3]: {"xpos": 230, "ypos": 150},
                ids[4]: {"xpos": 30, "ypos": 285}, ids[5]: {"xpos": 230, "ypos": 285},
@@ -288,7 +307,11 @@ plist = {
                ids[46]: {"xpos": 30, "ypos": 2985}, ids[47]: {"xpos": 230, "ypos": 2985},
                ids[48]: {"xpos": 30, "ypos": 3120}, ids[49]: {"xpos": 230, "ypos": 3120},
                ids[50]: {"xpos": 30, "ypos": 3255}, ids[51]: {"xpos": 230, "ypos": 3255},
-               ids[52]: {"xpos": 30, "ypos": 3390}, ids[53]: {"xpos": 230, "ypos": 3390}},
+               ids[52]: {"xpos": 30, "ypos": 3390}, ids[53]: {"xpos": 230, "ypos": 3390},
+               ids[54]: {"xpos": 30, "ypos": 3525}, ids[55]: {"xpos": 230, "ypos": 3525},
+               ids[56]: {"xpos": 30, "ypos": 3660}, ids[57]: {"xpos": 230, "ypos": 3660},
+               ids[58]: {"xpos": 30, "ypos": 3795}, ids[59]: {"xpos": 230, "ypos": 3795},
+               ids[60]: {"xpos": 30, "ypos": 3930}, ids[61]: {"xpos": 230, "ypos": 3930}},
 }
 with open(sys.argv[1], "wb") as f:
     plistlib.dump(plist, f)
@@ -320,7 +343,7 @@ install() {
 	do shell script quoted form of \"$bin/alfred-kitty\" & \" run \" & quoted form of q & \" > /dev/null 2>&1 &\"
 end alfred_script"
   restart_alfred
-  echo "Alfred: file actions \"Open in Yazi\" / \"Open in tmux\" and keywords \"note\", \"proj\", \"new\" (⌃⌥⌘N), \"sendto\" (⌃⌥⌘M), \"sendtonew\", \"finder\", \"term\" (⌃⌥⌘T), \"ssh\", \"dl\", \"lastdl\", \"shot\", \"jpsnip\", \"jptr\", \"jpshow\", \"dictate\", \"pypi\", \"colima\", \"wm\", \"aero\", \"repo\", \"alfredinstall\", \"go\" (menu) installed; terminal commands now run in kitty"
+  echo "Alfred: file actions \"Open in Yazi\" / \"Open in tmux\" and keywords \"note\", \"proj\", \"new\" (⌃⌥⌘N), \"sendto\" (⌃⌥⌘M), \"sendtonew\", \"finder\", \"term\" (⌃⌥⌘T), \"ssh\", \"dl\", \"lastdl\", \"shot\", \"jpsnip\", \"jptr\", \"jpshow\", \"dictate\", \"pypi\", \"colima\", \"present\" (⌃⌥⌘P), \"presentpick\", \"presentnet\", \"presentoff\", \"wm\", \"aero\", \"repo\", \"alfredinstall\", \"go\" (menu) installed; terminal commands now run in kitty"
 }
 
 uninstall() {
@@ -450,5 +473,5 @@ AS
     [ "${1:-}" = --float ] && { shift; title=(--title "kitty-float ${1:-$HOME}"); }
     nohup "$kitty_bin" --single-instance "${title[@]}" --directory "${1:-$HOME}" >/dev/null 2>&1 & ;;
   search) osascript -e "tell application id \"com.runningwithcrayons.Alfred\" to search \"$2\"" ;;
-  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac
