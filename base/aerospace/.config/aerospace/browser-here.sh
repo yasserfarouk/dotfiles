@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Open a link in the AeroSpace workspace you clicked it from, not wherever the browser already is.
 # Called by the Finicky helper apps ~/Applications/{Safari,Edge}Here.app (`browser-rule install`).
-#   browser-here.sh safari|edge URL
+#   browser-here.sh safari|edge URL|FILE   (a local file, or a file:// URL, is opened as a file:// URL)
 # A browser window already in the focused workspace gets the link as a new tab; otherwise the link
 # opens in a new window, which AeroSpace puts in the focused workspace. alt-shift-b
 # (browser-home.sh) later sends that window back to the browser's main workspace.
@@ -10,8 +10,10 @@ browser=$1 url=$2
 case $browser in
 safari) bundle=com.apple.Safari ;;
 edge) bundle=com.microsoft.edgemac ;;  # by bundle id: the name "Microsoft Edge" can resolve to Teams' WebView
-*) echo "usage: browser-here.sh safari|edge URL" >&2; exit 2 ;;
+*) echo "usage: browser-here.sh safari|edge URL|FILE" >&2; exit 2 ;;
 esac
+# a path (from the helper app's open-document handler) → percent-encoded file:// URL
+[[ $url == /* && -e $url ]] && url=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).as_uri())' "$url")
 
 # a Google Meet meeting link opens in the meeting workspace Z instead (meeting-ws.sh: Teams/Zoom),
 # on another screen if that one shows an empty workspace
