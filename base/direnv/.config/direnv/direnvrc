@@ -20,3 +20,12 @@ use_venv() {
 	[[ -e $activate ]] || return 0
 	builtin source "$activate"
 }
+
+# `use colima`: this project needs docker. Starts colima in the background on
+# entering the folder (returns at once); `colima-auto watch` (launchd) stops it
+# once no shell/editor/agent has been in this folder or its worktrees for 3 hours.
+use_colima() {
+	command -v colima-auto >/dev/null || PATH=$HOME/bin:$PATH
+	colima-auto start "$PWD" >/dev/null 2>&1 || true
+	log_status "colima: on (colima-auto status)"
+}
