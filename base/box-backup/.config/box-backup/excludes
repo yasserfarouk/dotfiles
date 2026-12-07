@@ -1,0 +1,49 @@
+# box-backup excludes: one pattern per line, applied inside every chosen folder (rclone globs)
+#   name/    a folder of that name at any depth        *.ext / name   files at any depth
+#   ~/path   one place under your home (a path ending in / is a folder; a whole chosen folder is skipped)
+
+# Rebuildable: environments, dependencies, caches
+.venv/
+venv/
+node_modules/
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.tox/
+.nox/
+.ipynb_checkpoints/
+.eggs/
+*.egg-info/
+.gradle/
+.next/
+.nuxt/
+.parcel-cache/
+.terraform/
+.direnv/
+.cache/
+*.pyc
+
+# Git internals: commits not on any remote (and stashes) go to DEST/<HOST>/.git-bundles instead
+.git/
+
+# Junk
+.DS_Store
+~$*
+*.swp
+.~lock.*#
+
+# Box itself, or already a copy of it
+~/Library/CloudStorage/
+~/storage/
+~/code/storage/
+~/icloud/
+~/Library/Mobile Documents/
+~/Library/Caches/
+~/.Trash/
+
+# Secrets (delete a line to back that up too)
+~/.ssh/
+~/.gnupg/
+~/Library/Keychains/
+~/.config/rclone/

@@ -1,0 +1,563 @@
+#!/bin/bash
+# box-backup: daily incremental backup of chosen home folders to Box (any rclone remote, or a local folder).
+#
+#   box-backup install [DEST]   set up: Box login (rclone), destination, folders, the launchd job, Full Disk Access
+#   box-backup pick             choose the home folders to back up (fzf, Tab = select, preview = size)
+#   box-backup run [-n] [--full]  back up now (-n: dry run, nothing written; --full: also complete copies of git repos)
+#   box-backup status           settings, last run, why it hasn't run yet, Full Disk Access, log tail
+#   box-backup restore [-f HOST] [FOLDER|all] [TARGET]   copy back from the backup (never deletes, keeps newer local files)
+#   box-backup log | uninstall
+#   box-backup auto             what launchd runs every 15 min: backs up once per evening, see below
+#
+# Git repos (REPOS=bundle, the default) are not copied: each one gets a bundle in DEST/<HOST>/.git-bundles/ with what
+# is on no remote — commits, every stash, and the uncommitted work (changes + untracked files not in .gitignore).
+# `run --full` (or FULL_DAYS) also copies them completely into DEST/<HOST>/.repos-full/; FULL_REPO=path lines (or
+# REPOS=full) copy those repos in place every day.
+# Each machine writes to DEST/<HOST>/<folder>. rclone sync is incremental (size + modified time); symlinks are kept
+# as .rclonelink files; files deleted or overwritten since the last run move to DEST/<HOST>/.versions/YYYY-MM-DD/
+# (kept KEEP_DAYS days). .git folders are never copied; each bundle's .info file says how to restore.
+# `auto` runs once per evening window: from AFTER:00 until UNTIL:00, when the Mac has been idle IDLE_MIN minutes,
+# on AC power or >= MIN_BATTERY %, and present-prep mode is off; a missed evening is caught up at the next idle
+# moment (CATCH_UP), a failed run retried after RETRY_MIN minutes, OVERDUE_H hours without success -> a notification.
+#
+# Settings: ~/.config/box-backup/defaults + excludes (tracked), ~/.config/box-backup.local (this machine: DEST, FOLDER…)
+# State: ~/.local/state/box-backup   Log: ~/Library/Logs/box-backup.log   launchd: com.yasser.box-backup
+# Bash 3.2-compatible (launchd runs /bin/bash).
+set -uo pipefail
+
+conf_dir=$HOME/.config/box-backup
+[ -f "$conf_dir/defaults" ] || conf_dir=$(dirname "$(realpath "$0")")/../../box-backup/.config/box-backup
+local_conf=${BOX_BACKUP_LOCAL:-$HOME/.config/box-backup.local}
+state=${BOX_BACKUP_STATE:-$HOME/.local/state/box-backup}
+log=$HOME/Library/Logs/box-backup.log
+label=com.yasser.box-backup
+plist=$HOME/Library/LaunchAgents/$label.plist
+agent=$HOME/Library/Application\ Support/box-backup/box-backup-agent
+protected="Desktop Documents Downloads"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+die() { echo "box-backup: $*" >&2; exit 1; }
+say() { echo "box-backup: $*"; }
+notify() { osascript -e "display notification \"${1//\"/\\\"}\" with title \"box-backup\"" >/dev/null 2>&1 || true; }
+
+# ---------- settings ----------
+DEST="" HOST="" AFTER=17 UNTIL=8 IDLE_MIN=10 MIN_BATTERY=50 OVERDUE_H=48 KEEP_DAYS=30 MAX_SIZE=15G BWLIMIT="" TRANSFERS=4 CATCH_UP=1 RETRY_MIN=120 REPOS=bundle FULL_DAYS=""
+folders=() full_repos=()
+read_conf() { # FILE [folders: replace|append]
+  local line key val got=0
+  [ -f "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line=$(printf '%s' "$line" | sed 's/[[:space:]]*$//; s/^[[:space:]]*//')
+    [ -n "$line" ] || continue
+    key=${line%%=*} val=${line#*=}
+    case $key in
+      FOLDER)
+        [ $got = 1 ] || { folders=(); got=1; }
+        val=${val#\~/}; val=${val%/}
+        [ -n "$val" ] && folders+=("$val") ;;
+      FULL_REPO)
+        val=${val#\~/}; val=${val%/}
+        [ -n "$val" ] && full_repos+=("$val") ;;
+      DEST | HOST | AFTER | UNTIL | IDLE_MIN | MIN_BATTERY | OVERDUE_H | KEEP_DAYS | MAX_SIZE | BWLIMIT | TRANSFERS | CATCH_UP | RETRY_MIN | REPOS | FULL_DAYS)
+        printf -v "$key" '%s' "$val" ;;
+      *) echo "box-backup: $1: unknown setting $key" >&2 ;;
+    esac
+  done <"$1"
+}
+read_conf "$conf_dir/defaults"
+read_conf "$local_conf"
+[ -n "${BOX_BACKUP_DEST:-}" ] && DEST=$BOX_BACKUP_DEST
+[ -n "$HOST" ] || HOST=$(scutil --get LocalHostName 2>/dev/null || hostname -s)
+DEST=${DEST%/}
+base=$DEST/$HOST
+
+set_local() { # KEY VALUE: set one KEY= line in the per-machine file
+  mkdir -p "$(dirname "$local_conf")"
+  [ -f "$local_conf" ] || printf '# box-backup settings for this machine (overrides ~/.config/box-backup/defaults)\n' >"$local_conf"
+  local tmp; tmp=$(mktemp)
+  grep -v "^$1=" "$local_conf" >"$tmp"
+  printf '%s=%s\n' "$1" "$2" >>"$tmp"
+  mv "$tmp" "$local_conf"
+}
+
+rclone_bin() { command -v rclone || die "rclone not found (brew install rclone)"; }
+is_remote() { case $DEST in /* | ./* | ~*) return 1 ;; *:*) return 0 ;; *) return 1 ;; esac; }
+
+# ---------- excludes -> rclone filter for one folder ----------
+filter_for() { # FOLDER [norepos] -> prints rclone filter lines; exit 2 if the whole folder is excluded
+  local f=$1 line p rel
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in '' | '#'*) continue ;; esac
+    line=$(printf '%s' "$line" | sed 's/[[:space:]]*$//')
+    if [ "${line#\~/}" != "$line" ]; then
+      p=${line#\~/}
+      if [ "$p" = "$f" ] || [ "$p" = "$f/" ]; then return 2; fi
+      case $p in "$f"/*) rel=${p#"$f"/} ;; *) continue ;; esac
+      case $rel in */) echo "- /${rel}**" ;; *) echo "- /$rel" ;; esac
+    else
+      case $line in */) echo "- ${line}**" ;; *) echo "- $line" ;; esac
+    fi
+  done <"$conf_dir/excludes"
+  # git repos: only their bundle is kept (see git_bundles), unless copied in place
+  [ "${2:-}" = norepos ] && return 0
+  local repo
+  while IFS= read -r repo; do
+    case $repo in "$HOME/$f" | "$HOME/$f"/*) ;; *) continue ;; esac
+    repo_in_place "$repo" && continue
+    rel=${repo#"$HOME/$f"}; rel=${rel#/}
+    if [ -z "$rel" ]; then echo "- /**"; else echo "- /$(glob_escape "$rel")/**"; fi
+  done <"$state/repos"
+}
+
+# ---------- time helpers ----------
+epoch_at() { # DAYS_AGO HOUR -> epoch of HOUR:00 that day
+  if date -v-1d >/dev/null 2>&1; then date -j -v-"$1"d -v"$2"H -v0M -v0S +%s; else date -d "$(date -d "$1 days ago" +%F) $2:00" +%s; fi
+}
+days_ago() { if date -v-1d >/dev/null 2>&1; then date -v-"$1"d +%F; else date -d "$1 days ago" +%F; fi; }
+last_success() { cat "$state/last-success" 2>/dev/null || echo 0; }
+fmt_time() { [ "${1:-0}" -gt 0 ] || { echo never; return; }; date -r "$1" '+%F %H:%M' 2>/dev/null || date -d "@$1" '+%F %H:%M'; }
+idle_secs() { ioreg -c IOHIDSystem 2>/dev/null | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}'; }
+
+# ---------- gate for `auto` ----------
+gate() { # prints why not (and returns 1) or returns 0 when a run may start now
+  local now h start last attempt in_win=0 overdue=0 idle batt
+  now=$(date +%s) h=$((10#$(date +%H)))
+  if [ "$AFTER" -lt "$UNTIL" ]; then
+    [ "$h" -ge "$AFTER" ] && [ "$h" -lt "$UNTIL" ] && in_win=1
+  else
+    { [ "$h" -ge "$AFTER" ] || [ "$h" -lt "$UNTIL" ]; } && in_win=1
+  fi
+  # the current window began at AFTER:00 today, or yesterday when it is still before AFTER
+  if [ "$h" -ge "$AFTER" ]; then start=$(epoch_at 0 "$AFTER"); else start=$(epoch_at 1 "$AFTER"); fi
+  last=$(last_success)
+  if [ "$last" -ge "$start" ]; then echo "done for this evening ($(fmt_time "$last"))"; return 1; fi
+  [ "$last" -gt 0 ] && [ $((now - last)) -gt $((OVERDUE_H * 3600)) ] && overdue=1
+  # outside the window, last evening's run was missed (lid closed, never idle): any idle moment of the day will do
+  if [ $in_win = 0 ] && [ $overdue = 0 ] && { [ "$CATCH_UP" != 1 ] || [ "$last" -eq 0 ]; }; then
+    printf 'waiting for %02d:00\n' "$AFTER"; return 1
+  fi
+  # a failed run is retried after RETRY_MIN, not every 15 min
+  attempt=$(cat "$state/last-attempt" 2>/dev/null || echo 0)
+  if [ "$attempt" -gt "$last" ] && [ $((now - attempt)) -lt $((RETRY_MIN * 60)) ]; then
+    echo "last run failed ($(fmt_time "$attempt")), retrying after $(fmt_time $((attempt + RETRY_MIN * 60)))"; return 1
+  fi
+  idle=$(idle_secs)
+  if [ -n "$idle" ] && [ "$idle" -lt $((IDLE_MIN * 60)) ]; then echo "waiting until idle ${IDLE_MIN} min (idle ${idle}s)"; return 1; fi
+  if command -v pmset >/dev/null && ! pmset -g batt | grep -q "AC Power"; then
+    batt=$(pmset -g batt | grep -o '[0-9]*%' | head -1 | tr -d %)
+    if [ -n "$batt" ] && [ "$batt" -lt "$MIN_BATTERY" ]; then echo "on battery ${batt}% (< ${MIN_BATTERY}%)"; return 1; fi
+  fi
+  if grep -q '"active": *true' "$HOME/.local/state/present-prep/state.json" 2>/dev/null; then echo "present-prep mode is on"; return 1; fi
+  if [ $overdue = 1 ]; then echo "overdue"; elif [ $in_win = 0 ]; then echo "catching up on a missed evening"; else echo "ready"; fi
+  return 0
+}
+
+# ---------- Full Disk Access probe ----------
+probe_tcc() { # [record]: can this process read the protected chosen folders? `auto` records it (= the launchd job's access)
+  local f bad=
+  for f in ${folders[@]+"${folders[@]}"}; do
+    case " $protected " in *" $f "*) ;; *) continue ;; esac
+    [ -d "$HOME/$f" ] || continue
+    ls -A "$HOME/$f" >/dev/null 2>&1 || bad="$bad $f"
+  done
+  if [ "${1:-}" != record ]; then [ -z "$bad" ] && return 0; echo "$bad"; return 1; fi
+  mkdir -p "$state"
+  if [ -n "$bad" ]; then echo "denied:$bad $(date '+%F %H:%M')" >"$state/fda"; else echo "ok $(date '+%F %H:%M')" >"$state/fda"; fi
+  [ -z "$bad" ]
+}
+
+# ---------- git repos ----------
+scan_repos() { # -> $state/repos: every git repo, worktree and submodule under the chosen folders
+  local f
+  mkdir -p "$state"
+  for f in ${folders[@]+"${folders[@]}"}; do
+    [ -d "$HOME/$f" ] || continue
+    find "$HOME/$f" \( -name node_modules -o -name .venv -o -name venv -o -name Library -o -name .Trash \) -prune \
+      -o -name .git \( -type d -o -type f \) -print -prune 2>/dev/null
+  done | sed 's|/\.git$||' | sort -u >"$state/repos"
+}
+repo_in_place() { # REPO: are its files copied with the folder? (REPOS=full, or under a FULL_REPO line)
+  local r
+  [ "$REPOS" = full ] && return 0
+  for r in ${full_repos[@]+"${full_repos[@]}"}; do
+    case $1 in "$HOME/$r" | "$HOME/$r"/*) return 0 ;; esac
+  done
+  return 1
+}
+glob_escape() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }
+
+# One bundle per repo with everything that is on no remote: commits, every stash, and (for repos whose files are
+# not copied) the uncommitted work — tracked changes and untracked files that are not ignored — as a commit on top
+# of HEAD (refs/box-backup/wip). Built in a scratch bare repo that borrows the repo's objects (alternates), so the
+# repo itself is never written to.
+git_bundles() {
+  local dir=$state/git-bundles seen repo rel key common gitdir T head tree wip n sig refs empty
+  local -a genv
+  empty=$(git hash-object -t tree /dev/null)
+  mkdir -p "$dir"
+  seen=$(mktemp)
+  while IFS= read -r repo; do
+    [ -n "$repo" ] || continue
+    rel=${repo#"$HOME"/} key=$(printf '%s' "$rel" | sed 's|/|__|g')
+    common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
+    gitdir=$(git -C "$repo" rev-parse --path-format=absolute --git-dir 2>/dev/null) || continue
+    T=$(mktemp -d "$state/scratch.XXXXXX")
+    if ! git init -q --bare "$T" || ! echo "$common/objects" >"$T/objects/info/alternates"; then rm -rf "$T"; continue; fi
+    genv=(GIT_INDEX_FILE="$T/index" GIT_OBJECT_DIRECTORY="$T/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$common/objects"
+      GIT_AUTHOR_NAME=box-backup GIT_AUTHOR_EMAIL=box-backup@localhost GIT_COMMITTER_NAME=box-backup GIT_COMMITTER_EMAIL=box-backup@localhost)
+    head=$(git -C "$repo" rev-parse -q --verify HEAD 2>/dev/null) || head=""
+    {
+      if [ "$gitdir" = "$common" ]; then
+        git -C "$repo" for-each-ref --format='create %(refname) %(objectname)' refs/heads refs/tags refs/remotes
+        git -C "$repo" stash list --format=%H 2>/dev/null | awk '{print "create refs/box-backup/stash-" NR-1, $1}'
+      else # a worktree: branches and stashes live in (and are bundled with) its main repo
+        git -C "$repo" for-each-ref --format='create %(refname) %(objectname)' refs/remotes
+        [ -n "$head" ] && echo "create refs/box-backup/head $head"
+      fi
+    } | git -C "$T" update-ref --stdin 2>/dev/null
+    tree=""
+    if ! repo_in_place "$repo"; then
+      cp "$gitdir/index" "$T/index" 2>/dev/null
+      tree=$(cd "$repo" && env "${genv[@]}" git add -A . 2>/dev/null && env "${genv[@]}" git write-tree 2>/dev/null) || {
+        rm -f "$T/index" # e.g. a split index: start from HEAD instead (slower, every file hashed)
+        tree=$(cd "$repo" && { [ -z "$head" ] || env "${genv[@]}" git read-tree "$head"; } &&
+          env "${genv[@]}" git add -A . 2>/dev/null && env "${genv[@]}" git write-tree 2>/dev/null)
+      } || { tree=""; echo "  uncommitted work NOT saved: ~/$rel"; }
+      if [ -n "$tree" ] && [ "$tree" != "$empty" ] && { [ -z "$head" ] || [ "$tree" != "$(git -C "$repo" rev-parse "$head^{tree}")" ]; }; then
+        # shellcheck disable=SC2086
+        wip=$(env "${genv[@]}" git -C "$repo" commit-tree "$tree" ${head:+-p $head} -m "box-backup: uncommitted work in ~/$rel, $(date '+%F %H:%M')") &&
+          git -C "$T" update-ref refs/box-backup/wip "$wip"
+      else
+        tree=""
+      fi
+    fi
+    refs="--branches --tags --glob=refs/box-backup/*"
+    # shellcheck disable=SC2086
+    n=$(git -C "$T" rev-list --count $refs --not --remotes 2>/dev/null) || n=0
+    if [ "$n" -gt 0 ]; then
+      echo "$key" >>"$seen"
+      sig=$({ git -C "$T" for-each-ref --format='%(objectname) %(refname)' | grep -v ' refs/box-backup/wip$'; echo "wip $tree"; } | shasum | cut -c1-40)
+      # shellcheck disable=SC2086
+      if [ -f "$dir/$key.bundle" ] && [ "$(sed -n 's/^refs-sig: //p' "$dir/$key.info" 2>/dev/null)" = "$sig" ]; then
+        :
+      elif git -C "$T" bundle create "$dir/$key.bundle.tmp" $refs --not --remotes >/dev/null 2>&1; then
+        mv "$dir/$key.bundle.tmp" "$dir/$key.bundle"
+        {
+          echo "repo: ~/$rel"
+          echo "commits on no remote: $n${tree:+ (incl. one with the uncommitted work)}"
+          echo "made: $(date '+%F %H:%M')"
+          echo "refs-sig: $sig"
+          echo "remotes:"; git -C "$repo" remote -v | sed 's/^/  /'
+          if [ -n "$tree" ]; then echo "uncommitted:"; git -C "$repo" status --short 2>/dev/null | head -50 | sed 's/^/  /'; fi
+          echo "restore:"
+          echo "  git clone <remote> ~/$rel   (no remote: git init ~/$rel)"
+          echo "  git -C ~/$rel fetch /path/to/$key.bundle 'refs/*:refs/bundle/*'"
+          echo "  branches: refs/bundle/heads/*   stashes: git stash apply refs/bundle/box-backup/stash-N"
+          echo "  uncommitted work: git -C ~/$rel checkout refs/bundle/box-backup/wip -- . && git -C ~/$rel reset"
+          repo_in_place "$repo" || echo "  (files ignored by .gitignore are not in the backup)"
+        } >"$dir/$key.info"
+        echo "  git bundle: ~/$rel ($n commit(s)${tree:+, uncommitted work})"
+      else
+        rm -f "$dir/$key.bundle.tmp"
+        echo "  git bundle FAILED: ~/$rel"
+      fi
+    fi
+    rm -rf "$T"
+  done <"$state/repos"
+  # drop bundles of repos that are fully pushed and clean now (or gone)
+  for b in "$dir"/*.bundle; do
+    [ -e "$b" ] || continue
+    key=$(basename "$b" .bundle)
+    grep -qxF "$key" "$seen" || rm -f "$b" "$dir/$key.info"
+  done
+  rm -f "$seen"
+}
+
+# ---------- run ----------
+run() { # [-n] [--full]
+  local dry=() rc=0 f flt today errs=0 skipped="" rcl n full=0 a repo rel
+  for a in "$@"; do
+    case $a in -n | --dry-run) dry=(--dry-run) ;; --full) full=1 ;; *) die "run: unknown option $a" ;; esac
+  done
+  [ -n "$DEST" ] || die "no DEST set (box-backup install)"
+  [ ${#folders[@]} -gt 0 ] || die "no folders chosen (box-backup pick)"
+  rcl=$(rclone_bin)
+  mkdir -p "$state" "$(dirname "$log")"
+  mkdir "$state/lock" 2>/dev/null && echo $$ >"$state/lock/pid" || {
+    if kill -0 "$(cat "$state/lock/pid" 2>/dev/null)" 2>/dev/null; then die "already running (pid $(cat "$state/lock/pid"))"; fi
+    rm -rf "$state/lock"; mkdir "$state/lock" && echo $$ >"$state/lock/pid"
+  }
+  trap 'rm -rf "$state/lock" "$state"/filter.*' EXIT
+  caffeinate -i -w $$ >/dev/null 2>&1 &
+  today=$(date +%F)
+  echo "== $(date '+%F %T') box-backup ${dry[*]:-}$([ $full = 1 ] && echo ' --full') -> $base (repos: $REPOS)"
+
+  # refuse to write into a folder this tool didn't make (a typo in DEST, someone else's folder)
+  if [ -z "$(${rcl} lsf "$base/.box-backup" 2>/dev/null)" ] && [ -n "$(${rcl} lsf --max-depth 1 "$base" 2>/dev/null)" ] && [ "${BOX_BACKUP_FORCE:-}" != 1 ]; then
+    echo "box-backup: $base exists and was not made by box-backup; refusing (BOX_BACKUP_FORCE=1 to use it)"; return 1
+  fi
+  if [ ${#dry[@]} -eq 0 ]; then
+    date +%s >"$state/last-attempt"
+    printf 'box-backup of %s (%s)\nupdated: %s\nfolders: %s\n' "$HOST" "$(whoami)" "$(date '+%F %T')" "${folders[*]}" |
+      "$rcl" rcat "$base/.box-backup" || { echo "box-backup: cannot write to $base"; return 1; }
+    "$rcl" copyto "$conf_dir/excludes" "$base/.box-backup-excludes" >/dev/null 2>&1 || true
+  fi
+
+  local denied; denied=$(probe_tcc) || echo "!! no access to:$denied — give Full Disk Access to $agent"
+  scan_repos
+  echo "-- git bundles ($(wc -l <"$state/repos" | tr -d ' ') repos)"
+  git_bundles
+
+  local common=(--links --max-size "$MAX_SIZE" --transfers "$TRANSFERS" --checkers 8 --tpslimit 10
+    --retries 1 --low-level-retries 10 --stats 15m --stats-one-line --stats-log-level NOTICE --log-level NOTICE)
+  [ -n "$BWLIMIT" ] && common+=(--bwlimit "$BWLIMIT")
+  for f in "${folders[@]}" .git-bundles; do
+    local src=$HOME/$f
+    [ "$f" = .git-bundles ] && src=$state/git-bundles
+    flt=$state/filter.$$
+    if [ "$f" = .git-bundles ]; then : >"$flt"; else
+      filter_for "$f" >"$flt" || { echo "-- $f: excluded by the excludes file, skipped"; continue; }
+    fi
+    if [ ! -d "$src" ]; then echo "-- $f: missing, skipped (the backup copy is kept)"; skipped="$skipped $f"; continue; fi
+    if ! ls -A "$src" >/dev/null 2>&1; then echo "-- $f: cannot read (Full Disk Access?), skipped"; skipped="$skipped $f"; errs=$((errs + 1)); continue; fi
+    if [ -z "$(ls -A "$src" 2>/dev/null)" ] && [ "$f" != .git-bundles ]; then echo "-- $f: empty, skipped (not wiping the backup copy)"; continue; fi
+    echo "-- $f"
+    nice -n 10 "$rcl" sync "$src" "$base/$f" ${common[@]+"${common[@]}"} ${dry[@]+"${dry[@]}"} --filter-from "$flt" \
+      --backup-dir "$base/.versions/$today/$f" || { rc=$?; errs=$((errs + 1)); echo "   rclone exit $rc"; }
+    if [ "$f" != .git-bundles ]; then
+      n=$("$rcl" lsf -R --files-only --min-size "$MAX_SIZE" --filter-from "$flt" "$src" 2>/dev/null | head -20)
+      [ -n "$n" ] && printf '   skipped, bigger than %s:\n%s\n' "$MAX_SIZE" "$(printf '%s\n' "$n" | sed 's/^/     /')"
+    fi
+  done
+
+  # run --full: complete copies of the repos that are otherwise only bundled, in .repos-full/ (incremental too)
+  if [ $full = 1 ] && [ "$REPOS" != full ]; then
+    local ferrs=$errs
+    while IFS= read -r repo; do
+      repo_in_place "$repo" && continue
+      rel=${repo#"$HOME"/}
+      filter_for "$rel" norepos >"$flt" || continue
+      echo "-- .repos-full/$rel"
+      nice -n 10 "$rcl" sync "$repo" "$base/.repos-full/$rel" ${common[@]+"${common[@]}"} ${dry[@]+"${dry[@]}"} --filter-from "$flt" \
+        --backup-dir "$base/.versions/$today/.repos-full/$rel" || { rc=$?; errs=$((errs + 1)); echo "   rclone exit $rc"; }
+    done <"$state/repos"
+    [ ${#dry[@]} -eq 0 ] && [ $errs = "$ferrs" ] && date +%s >"$state/last-full"
+  fi
+
+  if [ ${#dry[@]} -eq 0 ]; then
+    echo "-- prune .versions older than $KEEP_DAYS days"
+    local cutoff d; cutoff=$(days_ago "$KEEP_DAYS")
+    "$rcl" lsf --dirs-only "$base/.versions" 2>/dev/null | while IFS= read -r d; do
+      d=${d%/}
+      case $d in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) [[ $d < $cutoff ]] && { echo "   purge $d"; "$rcl" purge "$base/.versions/$d"; } ;; esac
+    done
+  fi
+
+  if [ ${#dry[@]} -gt 0 ]; then echo "== dry run done"; return $((errs > 0)); fi
+  if [ $errs -eq 0 ]; then
+    date +%s >"$state/last-success"
+    echo "ok $(date '+%F %H:%M')${skipped:+ (skipped:$skipped)}" >"$state/last-result"
+    echo "== $(date '+%F %T') done"
+  else
+    echo "failed $(date '+%F %H:%M'): $errs error(s), see $log" >"$state/last-result"
+    echo "== $(date '+%F %T') finished with $errs error(s)"
+    return 1
+  fi
+}
+
+rotate_log() { [ -f "$log" ] && [ "$(wc -c <"$log")" -gt 10000000 ] && mv -f "$log" "$log.1"; return 0; }
+
+auto() { # launchd entry point, every 15 min
+  local why last now
+  probe_tcc record >/dev/null 2>&1
+  why=$(gate) || {
+    last=$(last_success) now=$(date +%s)
+    if [ "$last" -gt 0 ] && [ $((now - last)) -gt $((OVERDUE_H * 3600)) ] && [ "$(cat "$state/notified" 2>/dev/null)" != "$(date +%F)" ]; then
+      notify "No backup since $(fmt_time "$last") ($why)"; date +%F >"$state/notified"
+    fi
+    return 0
+  }
+  [ -d "$state/lock" ] && kill -0 "$(cat "$state/lock/pid" 2>/dev/null)" 2>/dev/null && return 0
+  rotate_log
+  local opt=""
+  if [ -n "$FULL_DAYS" ] && [ $(($(date +%s) - $(cat "$state/last-full" 2>/dev/null || echo 0))) -gt $((FULL_DAYS * 86400)) ]; then opt=--full; fi
+  if ! run $opt >>"$log" 2>&1; then
+    [ "$(cat "$state/notified" 2>/dev/null)" = "fail $(date +%F)" ] || {
+      notify "Backup failed: $(cat "$state/last-result" 2>/dev/null) — box-backup log"; echo "fail $(date +%F)" >"$state/notified"
+    }
+  fi
+}
+
+# ---------- pick ----------
+pick() {
+  command -v fzf >/dev/null || die "fzf not found"
+  local cur tmp sel n=0 binds="" f
+  cur=$(printf '%s\n' ${folders[@]+"${folders[@]}"})
+  tmp=$(mktemp)
+  # chosen ones first (pre-selected), then the other folders of ~
+  { [ -n "$cur" ] && printf '%s\n' "$cur"
+    (cd "$HOME" && for f in * .[!.]*; do [ -d "$f" ] && [ ! -L "$f" ] && echo "$f"; done) | grep -vxF -f <(printf '%s\n' "$cur" | sed '/^$/d') 2>/dev/null
+  } >"$tmp"
+  n=$(printf '%s\n' "$cur" | sed '/^$/d' | wc -l | tr -d ' ')
+  for ((i = 0; i < n; i++)); do binds="${binds}toggle+down+"; done
+  sel=$(fzf --multi --sync --reverse --prompt 'back up> ' --header "Tab select · ↩ save · the first $n are the current choice" \
+    --bind "start:${binds}first" --preview "du -sh \"$HOME\"/{} 2>/dev/null | cut -f1; ls -A \"$HOME\"/{} | head -40" <"$tmp") || { rm -f "$tmp"; say "unchanged"; return 1; }
+  rm -f "$tmp"
+  [ -n "$sel" ] || { say "nothing chosen, unchanged"; return 1; }
+  mkdir -p "$(dirname "$local_conf")"
+  [ -f "$local_conf" ] || printf '# box-backup settings for this machine (overrides ~/.config/box-backup/defaults)\n' >"$local_conf"
+  tmp=$(mktemp)
+  grep -v '^FOLDER=' "$local_conf" >"$tmp"
+  printf '%s\n' "$sel" | sed 's/^/FOLDER=/' >>"$tmp"
+  mv "$tmp" "$local_conf"
+  say "backing up: $(printf '%s ' $sel)(saved in $local_conf)"
+}
+
+# ---------- install ----------
+build_agent() { # a tiny launcher binary: launchd runs it, so Full Disk Access is granted to it alone (not to bash)
+  local src hash
+  src='#include <spawn.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+extern char **environ;
+int main(int argc, char **argv) {
+  pid_t pid; int st, rc;
+  if (argc < 2) { fprintf(stderr, "usage: box-backup-agent PROGRAM [ARGS...]\n"); return 64; }
+  rc = posix_spawn(&pid, argv[1], NULL, NULL, argv + 1, environ);
+  if (rc) { fprintf(stderr, "box-backup-agent: %s: %s\n", argv[1], strerror(rc)); return 126; }
+  while (waitpid(pid, &st, 0) < 0) {}
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}'
+  hash=$(printf '%s' "$src" | shasum | cut -c1-12)
+  mkdir -p "$(dirname "$agent")"
+  if [ -x "$agent" ] && [ "$(cat "$agent.src-hash" 2>/dev/null)" = "$hash" ]; then return 0; fi
+  command -v cc >/dev/null || { say "no C compiler (xcode-select --install); launchd will run /bin/bash, which then needs Full Disk Access"; return 1; }
+  printf '%s\n' "$src" | cc -O2 -x c -o "$agent" - || return 1
+  codesign -s - -f -i "$label-agent" "$agent" >/dev/null 2>&1 || true
+  echo "$hash" >"$agent.src-hash"
+  say "built $agent (rebuilt: grant it Full Disk Access again)"
+}
+
+install() {
+  local d prog
+  [ "$(uname)" = Darwin ] || die "install sets up launchd (macOS); elsewhere run 'box-backup run' from cron or systemd"
+  rclone_bin >/dev/null
+  if [ -n "${1:-}" ]; then DEST=${1%/}; set_local DEST "$DEST"
+  elif [ -t 0 ] && ! grep -q '^DEST=' "$local_conf" 2>/dev/null; then
+    read -r -p "Save backups to (rclone remote:path or a local folder) [$DEST]: " d
+    DEST=${d:-$DEST}; DEST=${DEST%/}; set_local DEST "$DEST"
+  fi
+  base=$DEST/$HOST
+  if is_remote; then
+    local r=${DEST%%:*}
+    if ! rclone listremotes | grep -qx "$r:"; then
+      [ -t 0 ] || die "rclone has no remote '$r:' — run: rclone config create $r box   (opens the Box login in the browser)"
+      say "signing in to Box for rclone remote '$r:' (browser opens)…"
+      rclone config create "$r" box || die "rclone login failed"
+    fi
+    rclone mkdir "$base" || die "cannot create $base (Box login, permissions?)"
+  else
+    mkdir -p "$base" || die "cannot create $base"
+  fi
+  if [ -t 0 ] && ! grep -q '^FOLDER=' "$local_conf" 2>/dev/null; then pick || true; read_conf "$local_conf"; fi
+
+  prog=("/bin/bash" "$HOME/bin/box-backup" auto)
+  build_agent && prog=("$agent" "${prog[@]}")
+  mkdir -p "$(dirname "$plist")" "$(dirname "$log")" "$state"
+  {
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array>
+EOF
+    for d in "${prog[@]}"; do printf '    <string>%s</string>\n' "$d"; done
+    cat <<EOF
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>LANG</key><string>en_US.UTF-8</string>
+  </dict>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict></plist>
+EOF
+  } >"$plist"
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist" || die "launchctl bootstrap failed"
+  say "installed: every evening from $AFTER:00 when idle ${IDLE_MIN} min -> $base"
+  say "folders: ${folders[*]}"
+  sleep 3
+  if ! grep -q '^ok' "$state/fda" 2>/dev/null; then
+    say "the job cannot read:$(sed -n 's/^denied:\(.*\) [0-9-]* [0-9:]*$/\1/p' "$state/fda" 2>/dev/null)"
+    say "give Full Disk Access to box-backup-agent: drag it from the Finder window into the list (+ also works)"
+    open -R "$agent" 2>/dev/null
+    open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+    say "then check with: box-backup status"
+  fi
+}
+
+uninstall() {
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  rm -f "$plist"
+  say "daily backup removed (settings, state and the backup itself are kept)"
+}
+
+status() {
+  local why
+  echo "destination: $base"
+  echo "folders:     ${folders[*]:-(none — box-backup pick)}"
+  echo "settings:    $conf_dir/{defaults,excludes} + $local_conf"
+  echo "git repos:   $([ "$REPOS" = full ] && echo 'copied in full' || echo "bundles only (commits/stashes/uncommitted work)${full_repos[*]:+, in full: ${full_repos[*]}}"); last full copy (run --full): $(fmt_time "$(cat "$state/last-full" 2>/dev/null || echo 0)")${FULL_DAYS:+, every $FULL_DAYS days}"
+  echo "window:      from $AFTER:00 to $UNTIL:00, idle ${IDLE_MIN} min; versions kept ${KEEP_DAYS} days"
+  echo "last ok:     $(fmt_time "$(last_success)")"
+  echo "last run:    $(cat "$state/last-result" 2>/dev/null || echo none)"
+  why=$(gate); echo "next:        $why"
+  if [ -f "$plist" ]; then
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || echo "schedule:    NOT LOADED (box-backup install)"
+  else
+    echo "schedule:    not installed (box-backup install)"
+  fi
+  echo "disk access: $(cat "$state/fda" 2>/dev/null || echo 'unknown (not checked by the job yet)') [as the launchd job]"
+  [ -d "$state/lock" ] && kill -0 "$(cat "$state/lock/pid" 2>/dev/null)" 2>/dev/null && echo "running:     pid $(cat "$state/lock/pid")"
+  [ -f "$log" ] && { echo "log ($log):"; tail -n 8 "$log" | sed 's/^/  /'; }
+  return 0
+}
+
+restore() { # [-f HOST] [FOLDER|all] [TARGET]
+  local from=$HOST what target f
+  [ "${1:-}" = -f ] && { from=$2; shift 2; }
+  what=${1:-all} target=${2:-}
+  local src=$DEST/$from
+  if [ "$what" = all ]; then
+    rclone_bin >/dev/null
+    rclone lsf --dirs-only "$src" | sed 's|/$||' | grep -vxE '\.versions|\.git-bundles' | while IFS= read -r f; do
+      say "restoring $f -> ${target:-$HOME}/$f"
+      rclone copy "$src/$f" "${target:-$HOME}/$f" --links --update --progress </dev/null
+    done
+  else
+    target=${target:-$HOME/$what}
+    say "restoring $src/$what -> $target"
+    rclone copy "$src/$what" "$target" --links --update --progress
+  fi
+  say "git bundles (commits on no remote): rclone copy $src/.git-bundles DIR — see each .info file"
+  say "older/deleted versions: rclone lsf $src/.versions"
+}
+
+case ${1:-status} in
+  run) shift; run "$@" 2>&1 | tee -a "$log" ;;
+  auto) auto ;;
+  install) shift; install "$@" ;;
+  uninstall) uninstall ;;
+  status) status ;;
+  pick) pick ;;
+  restore) shift; restore "$@" ;;
+  log) tail -n 60 -f "$log" ;;
+  -h | --help | help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $1 (install|pick|run|status|restore|log|uninstall)" ;;
+esac
