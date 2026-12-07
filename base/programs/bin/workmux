@@ -6,12 +6,13 @@
 # name worktrees themselves) passes through unchanged.
 # Compare fully resolved paths (symlinks followed): with `.` in PATH and the shell in base/programs/bin, ./workmux and
 # the ~/bin/workmux link are both this script, and comparing only their folders made them exec each other forever.
+# -f too: with the shell in dotfiles/base, ./workmux is the stow package folder, and -x alone took it (exit 126).
 self=$(realpath "${BASH_SOURCE[0]}")
 real=
 IFS=: read -ra dirs <<<"$PATH"
 for d in "${dirs[@]}"; do
   c=$d/workmux
-  [ -x "$c" ] && [ "$(realpath "$c")" != "$self" ] && { real=$c; break; }
+  [ -f "$c" ] && [ -x "$c" ] && [ "$(realpath "$c")" != "$self" ] && { real=$c; break; }
 done
 [ -n "$real" ] || { echo "workmux: real binary not found on PATH" >&2; exit 127; }
 
