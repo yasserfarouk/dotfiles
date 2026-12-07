@@ -20,3 +20,18 @@ require("yamb"):setup({
 	cli = "fzf",
 	path = home .. "/.config/yazi/bookmark",
 })
+
+-- Linemode "size_mtime" (set in yazi.toml): size and modification date on every row, whatever the sort order.
+-- Folder sizes show once yazi has computed them (e.g. after sorting by size), else "-".
+function Linemode:size_mtime()
+	local t = math.floor(self._file.cha.mtime or 0)
+	if t == 0 then
+		t = ""
+	elseif os.date("%Y", t) == os.date("%Y") then
+		t = os.date("%b %d %H:%M", t)
+	else
+		t = os.date("%b %d  %Y", t)
+	end
+	local size = self._file:size()
+	return string.format("%7s  %s", size and ya.readable_size(size) or "-", t)
+end

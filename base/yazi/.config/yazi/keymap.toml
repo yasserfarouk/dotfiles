@@ -137,3 +137,34 @@ run = '''
   shell 'open -R %s'
 '''
 desc = "Reveal selection (or hovered) in Finder"
+
+# The preset's mtime/btime/size sort keys also switch the linemode; keep "size_mtime" instead.
+[[mgr.prepend_keymap]]
+on   = [ ",", "m" ]
+run  = "sort mtime --reverse=no"
+desc = "Sort by modified time"
+
+[[mgr.prepend_keymap]]
+on   = [ ",", "M" ]
+run  = "sort mtime --reverse"
+desc = "Sort by modified time (reverse)"
+
+[[mgr.prepend_keymap]]
+on   = [ ",", "b" ]
+run  = "sort btime --reverse=no"
+desc = "Sort by birth time"
+
+[[mgr.prepend_keymap]]
+on   = [ ",", "B" ]
+run  = "sort btime --reverse"
+desc = "Sort by birth time (reverse)"
+
+[[mgr.prepend_keymap]]
+on   = [ ",", "s" ]
+run  = "sort size --reverse=no"
+desc = "Sort by size"
+
+[[mgr.prepend_keymap]]
+on   = [ ",", "S" ]
+run  = "sort size --reverse"
+desc = "Sort by size (reverse)"
