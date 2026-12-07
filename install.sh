@@ -136,6 +136,8 @@ echo "Keeping the Mac awake while coding agents run (lid open)"
 "$(dirname "$0")/base/programs/bin/agent-awake" install || echo "Warning: agent-awake install failed"
 # colima (docker VM) only on demand: `use colima` projects start it, the watcher stops it 3 h after the last use
 "$(dirname "$0")/base/programs/bin/colima-auto" install || echo "Warning: colima-auto install failed"
+# daily incremental backup of chosen home folders to Box (asks for the Box login, folders and Full Disk Access)
+"$(dirname "$0")/base/programs/bin/box-backup" install || echo "Warning: box-backup install failed (run box-backup install later)"
 "$(dirname "$0")/base/programs/bin/screen-translate" build || echo "Warning: screen-translate build failed (needs the Xcode command line tools)"
 
 echo "Building ~/Applications/ZipShare.app (zip + password + Outlook drafts, GUI for zipshare)"

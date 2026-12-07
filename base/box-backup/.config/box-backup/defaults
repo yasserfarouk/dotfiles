@@ -1,0 +1,43 @@
+# box-backup defaults (tracked in the dotfiles). Per-machine overrides go in ~/.config/box-backup.local
+# (same KEY=value lines; box-backup install / pick write it). FOLDER lines there replace these FOLDER lines.
+
+# Where to save: an rclone remote:path or a local folder; each machine writes to DEST/<HOST>/
+DEST=box:Yasser/backups
+# HOST=            (default: scutil --get LocalHostName)
+
+# When the daily run may start: between AFTER:00 and UNTIL:00 (next morning), once the Mac has been idle
+# IDLE_MIN minutes, on AC power or at least MIN_BATTERY %, and not in present-prep mode
+AFTER=17
+UNTIL=8
+IDLE_MIN=10
+MIN_BATTERY=50
+# Evening missed (lid closed, never idle): CATCH_UP=1 runs at the next idle moment of the day instead
+CATCH_UP=1
+# No success for OVERDUE_H hours: a notification
+OVERDUE_H=48
+# A failed run is retried after RETRY_MIN minutes
+RETRY_MIN=120
+
+# Deleted / overwritten files are kept in DEST/<HOST>/.versions/YYYY-MM-DD/ this many days
+KEEP_DAYS=30
+# Files bigger than this are skipped (and listed in the log); Box's per-file limit depends on the plan
+MAX_SIZE=15G
+# Upload speed limit (rclone --bwlimit, e.g. 20M or "08:00,5M 18:00,off"); empty = none
+BWLIMIT=
+TRANSFERS=4
+
+# Git repos: REPOS=bundle (default) copies none of their files, only one bundle per repo with what is on no remote:
+# commits, stashes, and the uncommitted work (changes + untracked files; .gitignore'd files are not kept).
+# REPOS=full copies every repo in place. `box-backup run --full` (or every FULL_DAYS days) also makes complete
+# copies in DEST/<HOST>/.repos-full/. FULL_REPO=path (under ~, repeatable) copies those repos in place every day.
+REPOS=bundle
+FULL_DAYS=
+# FULL_REPO=code/papers_current/2027paper
+
+# Folders of your home to back up (box-backup pick chooses them)
+FOLDER=Desktop
+FOLDER=Documents
+FOLDER=code
+FOLDER=important
+FOLDER=papers
+FOLDER=templates

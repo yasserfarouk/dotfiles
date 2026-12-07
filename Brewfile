@@ -170,6 +170,7 @@ brew "noti"
 brew "ollama"
 brew "open-mpi"
 brew "ripgrep"
+brew "rclone"   # box-backup: home folders -> Box
 brew "opencode"
 brew "claude-code"
 brew "pi-coding-agent"   # pi agent (workmux-aware)
