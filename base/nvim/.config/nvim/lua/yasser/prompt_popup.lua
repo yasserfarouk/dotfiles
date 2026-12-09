@@ -10,7 +10,30 @@
 --   PROMPT_POPUP_SYNTAX  syntax highlighting to use (no filetype, so no ftplugin/LSP)
 --   <C-s> (normal/insert), <CR> (normal)  save and quit = submit
 --   <C-c> (normal), ZQ, :q!, :cq           cancel (an empty result also counts as cancel)
+--   p / P (normal), <C-v> (insert)         with an image on the clipboard (image data, or an image
+--                                          file copied in Finder): insert its absolute path at the
+--                                          cursor (saved to ~/.cache/prompt-images/, or the original
+--                                          file; see lua/yasser/image_paste.lua); else the usual
 local M = {}
+
+-- Insert the absolute path of the clipboard image (image data or a Finder-copied image file;
+-- lua/yasser/image_paste.lua: saved to ~/.cache/prompt-images/, or the original file) inline.
+-- False if there is none.
+local function paste_image(after)
+	local ip = require("yasser.image_paste")
+	local what = ip.detect()
+	local file = what and ip.save_to(what, vim.fn.expand("~/.cache/prompt-images"))
+	if not file then return false end
+	if file:find("%s") then file = "'" .. file:gsub("'", "'\\''") .. "'" end
+	local line, col = vim.api.nvim_get_current_line(), vim.api.nvim_win_get_cursor(0)[2]
+	local at = after and line ~= "" and col + 1 or col -- byte index where the text goes
+	local before_ch, after_ch = line:sub(at, at), line:sub(at + 1, at + 1)
+	local text = (before_ch ~= "" and not before_ch:match("%s") and " " or "") .. file
+		.. ((after_ch == "" or not after_ch:match("%s")) and " " or "")
+	vim.api.nvim_buf_set_text(0, vim.fn.line(".") - 1, at, vim.fn.line(".") - 1, at, { text })
+	vim.api.nvim_win_set_cursor(0, { vim.fn.line("."), at + #text - (vim.fn.mode() == "i" and 0 or 1) })
+	return true
+end
 
 local function chrome_off()
 	local o = vim.o
@@ -53,6 +76,17 @@ function M.setup()
 		vim.keymap.set("i", "<CR>", function() vim.cmd("stopinsert") submit() end, { buffer = true })
 	end
 	vim.keymap.set("n", "<C-c>", "<cmd>cquit!<cr>", { buffer = true })
+	for _, key in ipairs({ "p", "P" }) do
+		vim.keymap.set("n", key, function()
+			if vim.v.register:match('^["+*]$') and paste_image(key == "p") then return end
+			vim.cmd(('normal! "%s%s%s'):format(vim.v.register, vim.v.count > 0 and vim.v.count or "", key))
+		end, { buffer = true, desc = "Put (image → path)" })
+	end
+	vim.keymap.set("i", "<C-v>", function()
+		if not paste_image(false) then
+			vim.api.nvim_feedkeys(vim.keycode("<C-v>"), "n", false)
+		end
+	end, { buffer = true, desc = "Paste image path / insert literal" })
 
 	local hint = os.getenv("PROMPT_POPUP_HINT")
 	if hint and hint ~= "" then
