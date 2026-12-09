@@ -205,20 +205,66 @@ return {
 			{ "<leader>u", "<cmd>UndotreeToggle<cr>", desc = "undo tree" },
 		},
 	},
-	-- Paste/embed images from clipboard or drag-and-drop
+	-- Paste images: p / P (normal) and <C-v> (insert) with an image on the clipboard (image data
+	-- and no text, or an image file copied in Finder) save it to .images/ beside the file and
+	-- insert a link in the file type's own syntax (markdown/rst/html/asciidoc/org/typst link,
+	-- LaTeX figure); other file types get just the path. Settings (name asked or automatic
+	-- YYYYMMDD-HHMMSS[-original], never with spaces; copied files into .images/, linked where they
+	-- are, or everything into ~/.nvim-images/; copy or symlink): <leader>I menu / :ImagePaste
+	-- (lua/yasser/image_paste.lua).
+	-- Also <leader>P and drag-and-drop.
 	{
 		"HakonHarnes/img-clip.nvim",
 		event = "VeryLazy",
 		opts = {
 			default = {
-				dir_path = "assets/images",
-				prompt_for_file_name = true,
+				dir_path = ".images",
+				relative_to_current_file = true,
+				relative_template_path = true,
+				-- <leader>P / drag-and-drop: our own (sanitized) name question, cancel = automatic
+				file_name = function()
+					local ip = require("yasser.image_paste")
+					return ip.choose_name() or ip.auto_name()
+				end,
+				prompt_for_file_name = false,
+				copy_images = true,
 				drag_and_drop = {
 					enabled = true,
 					insert_mode = true,
 				},
 			},
+			filetypes = {
+				-- the plugin's tex default writes the path relative to cwd
+				tex = { relative_template_path = true },
+				plaintex = { relative_template_path = true },
+			},
 		},
+		config = function(_, opts)
+			require("img-clip").setup(opts)
+			local ip = require("yasser.image_paste")
+
+			-- what an image put would paste here, or nil (→ the normal put)
+			local function image_here()
+				if not vim.v.register:match('^["+*]$') or not vim.bo.modifiable or vim.bo.buftype ~= "" then
+					return nil
+				end
+				return ip.detect()
+			end
+			local function put(key)
+				return function()
+					local what = image_here()
+					if not what then return key end
+					vim.schedule(function() ip.paste_into_file(what, key ~= "P") end)
+					return "<Ignore>"
+				end
+			end
+			vim.keymap.set("n", "p", put("p"), { expr = true, desc = "Put (image → .images/ + link)" })
+			vim.keymap.set("n", "P", put("P"), { expr = true, desc = "Put above (image → .images/ + link)" })
+			-- insert mode: <C-v> (kitty's ⌘V sends nothing for an image-only clipboard);
+			-- without an image it is the usual literal-character insert
+			vim.keymap.set("i", "<C-v>", put("<C-v>"), { expr = true, desc = "Paste image (→ .images/ + link) / literal" })
+			vim.keymap.set("n", "<leader>I", ip.menu, { desc = "Image paste settings" })
+		end,
 		keys = {
 			{ "<leader>P", "<cmd>PasteImage<cr>", desc = "Paste image from clipboard" },
 		},
