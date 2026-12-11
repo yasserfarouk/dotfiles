@@ -4,3 +4,7 @@
 eval /Users/yasser/miniforge3/bin/conda "shell.fish" "hook" $argv | source
 # <<< conda initialize <<<
 
+
+
+# Added by Antigravity CLI installer
+set -gx PATH "/Users/yasser/.local/bin" $PATH

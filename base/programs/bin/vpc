@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# vpc: move text, images and files between this Mac and the NEC cloud VPC (Azure Virtual Desktop in Windows App)
+# through a Box folder both sides can open. NEC's host pools turn clipboard and drive redirection off
+# (redirectclipboard:i:0, drivestoredirect:s: in their signed RDP settings), so this uses an approved store instead
+# of the RDP channel.
+#   Mac → VPC: things land in  VPC-transfer/to-vpc/   (on the VPC: open it in Box in the browser, download)
+#   VPC → Mac: upload them to  VPC-transfer/from-vpc/ (on the Mac: `vpc get`)
+# The folder is $VPC_TRANSFER_DIR, else the first line of ~/.config/vpc-transfer, else Box-Box/Yasser/VPC-transfer.
+#
+# Usage: vpc send [PATH…]   copy files/folders to to-vpc; no PATH: the clipboard (copied files, else an image, else text)
+#        vpc shot           select a screen region, save it to to-vpc as a PNG
+#        vpc text [TEXT]    save TEXT (default: the clipboard text) to to-vpc as a .txt
+#        vpc get [NAME]     the newest item in from-vpc (or NAME): text → clipboard, image → clipboard,
+#                           other files → copied into ~/Downloads and revealed
+#        vpc ls [to|from]   list both folders (or one), newest first
+#        vpc open [to|from] open the folder in Finder (default: the transfer folder)
+#        vpc clean [-y] [DAYS]  move items older than DAYS (default 14) in both folders to the Trash, asks first unless -y
+#        vpc --alfred [Q]   from-vpc items as Alfred script-filter JSON (Alfred `vpcget`)
+set -euo pipefail
+export LANG=${LANG:-en_US.UTF-8}
+
+die() { echo "vpc: $*" >&2; notify "$*"; exit 1; }
+notify() { osascript -e 'on run a' -e 'display notification (item 1 of a) with title "vpc"' -e 'end run' "$1" >/dev/null 2>&1 || true; }
+
+dir=${VPC_TRANSFER_DIR:-}
+[ -z "$dir" ] && [ -f "$HOME/.config/vpc-transfer" ] && dir=$(head -n1 "$HOME/.config/vpc-transfer")
+dir=${dir:-$HOME/Library/CloudStorage/Box-Box/Yasser/VPC-transfer}
+dir=${dir/#\~/$HOME}
+to=$dir/to-vpc
+from=$dir/from-vpc
+
+setup() {
+  [ -d "$(dirname "$dir")" ] || die "$(dirname "$dir") is missing (is Box Drive running?)"
+  mkdir -p "$to" "$from"
+  [ -f "$dir/README.txt" ] || cat >"$dir/README.txt" <<'EOF'
+VPC-transfer: moving things between the Mac and the cloud VPC (clipboard and drive sharing are off by NEC policy).
+
+Mac -> VPC: on the Mac `vpc send` / `vpc shot` / `vpc text` (Alfred: vpcsend, vpcshot, vpctext, file action
+            "Send to VPC") put things in to-vpc/. On the VPC open Box (https://nec.app.box.com) in the browser,
+            go to Yasser/VPC-transfer/to-vpc and download, or open a .txt and copy its text.
+VPC -> Mac: on the VPC upload to Yasser/VPC-transfer/from-vpc (drag and drop into the Box web page; for text,
+            save it as a .txt in Notepad first, for a screenshot Win+Shift+S then save it from Snipping Tool).
+            On the Mac `vpc get` (Alfred: vpcget) puts the newest one on the clipboard (text, images) or in Downloads.
+`vpc clean` moves items older than 14 days to the Trash.
+EOF
+}
+
+stamp() { date +%Y%m%d-%H%M%S; }
+
+# a name in DIR that is not taken: NAME, else NAME-2.ext, NAME-3.ext, …
+unique() {
+  local d=$1 name=$2 base ext n=2
+  [ -e "$d/$name" ] || { printf '%s\n' "$d/$name"; return; }
+  case $name in
+    ?*.*) base=${name%.*} ext=.${name##*.} ;;
+    *) base=$name ext= ;;
+  esac
+  while [ -e "$d/$base-$n$ext" ]; do n=$((n + 1)); done
+  printf '%s\n' "$d/$base-$n$ext"
+}
+
+# the pasteboard through AppKit: files (one path per line), image (written as PNG to $2), setimage FILE
+pb() {
+  osascript -l JavaScript - "$@" <<'EOF'
+ObjC.import('AppKit');
+function run(argv) {
+  const pb = $.NSPasteboard.generalPasteboard;
+  if (argv[0] === 'files') {
+    const a = pb.readObjectsForClassesOptions($([$.NSURL]), $({NSPasteboardURLReadingFileURLsOnlyKey: true}));
+    if (!a || a.isNil()) return '';
+    const r = [];
+    for (let i = 0; i < a.count; i++) r.push(a.objectAtIndex(i).path.js);
+    return r.join('\n');
+  }
+  if (argv[0] === 'image') {
+    let d = pb.dataForType('public.png');
+    if (d.isNil()) {
+      const t = pb.dataForType('public.tiff');
+      if (t.isNil()) return '';
+      d = $.NSBitmapImageRep.imageRepWithData(t).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+    }
+    return d.writeToFileAtomically(argv[1], true) ? argv[1] : '';
+  }
+  if (argv[0] === 'setimage') {
+    const img = $.NSImage.alloc.initWithContentsOfFile(argv[1]);
+    if (img.isNil()) return '';
+    pb.clearContents;
+    return pb.writeObjects($([img])) ? 'ok' : '';
+  }
+  return '';
+}
+EOF
+}
+
+send_paths() {
+  local p dest n=0 last=
+  for p in "$@"; do
+    [ -e "$p" ] || die "no such file: $p"
+    p=${p%/}
+    dest=$(unique "$to" "$(basename "$p")")
+    cp -R "$p" "$dest"
+    n=$((n + 1)); last=$(basename "$dest")
+  done
+  if [ $n -eq 1 ]; then msg="$last → to-vpc"; else msg="$n items → to-vpc"; fi
+  echo "$msg"; notify "$msg"
+}
+
+send_text() {
+  local text=$1 first dest
+  [ -n "$text" ] || die "no text (the clipboard is empty)"
+  first=$(printf '%s' "$text" | head -n1 | tr -cs 'A-Za-z0-9' '-' | cut -c1-30 | sed 's/^-*//; s/-*$//')
+  dest=$(unique "$to" "$(stamp)${first:+-$first}.txt")
+  printf '%s\n' "$text" >"$dest"
+  echo "$(basename "$dest") → to-vpc"; notify "Text → to-vpc/$(basename "$dest")"
+}
+
+send_clipboard() {
+  local files img tmp
+  files=$(pb files)
+  if [ -n "$files" ]; then
+    local IFS=$'\n'
+    # shellcheck disable=SC2086
+    set -- $files
+    send_paths "$@"; return
+  fi
+  tmp=$(unique "$to" "$(stamp)-clipboard.png")
+  img=$(pb image "$tmp")
+  if [ -n "$img" ] && [ -s "$img" ]; then
+    echo "$(basename "$img") → to-vpc"; notify "Image → to-vpc/$(basename "$img")"; return
+  fi
+  rm -f "$tmp"
+  send_text "$(pbpaste)"
+}
+
+cmd_shot() {
+  local dest
+  dest=$(unique "$to" "$(stamp)-screenshot.png")
+  screencapture -i "$dest"
+  [ -s "$dest" ] || { rm -f "$dest"; echo "cancelled"; exit 0; }
+  echo "$(basename "$dest") → to-vpc"; notify "Screenshot → to-vpc/$(basename "$dest")"
+}
+
+# items of a folder, newest first (top level only; Box's temporary/hidden files left out)
+items() {
+  local d=$1
+  [ -d "$d" ] || return 0
+  ls -t "$d" 2>/dev/null | grep -v -E '^(\.|~\$|README\.txt$)' || true
+}
+
+cmd_get() {
+  local name=${1:-} f ext dest
+  if [ -z "$name" ]; then
+    name=$(items "$from" | head -n1)
+    [ -n "$name" ] || die "from-vpc is empty (upload to Yasser/VPC-transfer/from-vpc in Box on the VPC)"
+  fi
+  f=$from/$name
+  [ -e "$f" ] || die "no such item in from-vpc: $name"
+  ext=$(printf '%s' "${name##*.}" | tr '[:upper:]' '[:lower:]')
+  [ -d "$f" ] && ext=/
+  case $ext in
+    txt|md|text|log|csv|tsv|json|yaml|yml)
+      # Notepad may write UTF-16 or a UTF-8 BOM
+      python3 -I -c 'import sys
+b = open(sys.argv[1], "rb").read()
+enc = "utf-16" if b.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+try: t = b.decode(enc)
+except UnicodeDecodeError: t = b.decode("cp932", errors="replace")
+sys.stdout.write(t.replace("\r\n", "\n").rstrip("\n"))' "$f" | pbcopy
+      echo "text of $name copied"; notify "Copied the text of $name" ;;
+    png|jpg|jpeg|gif|tif|tiff|bmp|heic|webp)
+      [ -n "$(pb setimage "$f")" ] || die "could not read the image $name"
+      echo "image $name copied"; notify "Copied the image $name" ;;
+    *)
+      dest=$(unique "$HOME/Downloads" "$name")
+      cp -R "$f" "$dest"
+      open -R "$dest"
+      echo "$name → $dest"; notify "$name → Downloads" ;;
+  esac
+}
+
+cmd_ls() {
+  local which=${1:-} d label
+  for label in to from; do
+    [ -n "$which" ] && [ "$which" != "$label" ] && continue
+    d=$dir/$label-vpc
+    echo "== $label-vpc ($d)"
+    items "$d" | head -n 30 | sed 's/^/  /'
+  done
+}
+
+cmd_open() {
+  case ${1:-} in
+    to) open "$to" ;; from) open "$from" ;; "") open "$dir" ;; *) die "open: to or from" ;;
+  esac
+}
+
+cmd_clean() {
+  local yes=0 days=14 old
+  [ "${1:-}" = -y ] && { yes=1; shift; }
+  [ -n "${1:-}" ] && days=$1
+  case $days in *[!0-9]*|"") die "clean: DAYS must be a number" ;; esac
+  old=$(find "$to" "$from" -mindepth 1 -maxdepth 1 ! -name '.*' -mtime +"$days" 2>/dev/null || true)
+  [ -n "$old" ] || { echo "nothing older than $days days"; return; }
+  printf '%s\n' "$old" | sed "s|^$dir/|  |"
+  if [ $yes -eq 0 ]; then
+    read -r -p "Move these $(printf '%s\n' "$old" | wc -l | tr -d ' ') items? [y/N] " a
+    case $a in y|Y|yes) ;; *) echo "kept"; return ;; esac
+  fi
+  printf '%s\n' "$old" | while IFS= read -r p; do if command -v trash >/dev/null; then trash "$p"; else /bin/rm -rf -- "$p"; fi; done
+  echo "moved to the Trash"
+}
+
+cmd_alfred() {
+  local q=${1:-}
+  python3 -I - "$from" <<'EOF' | "$HOME/bin/alfred-fuzzy" "$q"
+import json, os, sys, time
+d = sys.argv[1]
+names = [n for n in (os.listdir(d) if os.path.isdir(d) else []) if not n.startswith((".", "~$")) and n != "README.txt"]
+names.sort(key=lambda n: os.path.getmtime(os.path.join(d, n)), reverse=True)
+items = []
+for n in names:
+    p = os.path.join(d, n)
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
+    items.append({"title": n, "subtitle": f"{when}  ↩ copy text / image, or save to Downloads  ⌥ reveal", "arg": n,
+                  "type": "file:skipcheck", "icon": {"type": "fileicon", "path": p},
+                  "mods": {"alt": {"arg": p, "subtitle": "Reveal in Finder", "variables": {"act": "reveal"}}}})
+if not items:
+    items = [{"title": "from-vpc is empty", "subtitle": "On the VPC: upload to Yasser/VPC-transfer/from-vpc in Box", "valid": False}]
+print(json.dumps({"items": items}))
+EOF
+}
+
+sub=${1:-}
+[ $# -gt 0 ] && shift
+setup
+case $sub in
+  send) if [ $# -gt 0 ]; then send_paths "$@"; else send_clipboard; fi ;;
+  shot) cmd_shot ;;
+  text) if [ $# -gt 0 ]; then send_text "$*"; else send_text "$(pbpaste)"; fi ;;
+  get) cmd_get "${1:-}" ;;
+  ls) cmd_ls "${1:-}" ;;
+  open) cmd_open "${1:-}" ;;
+  clean) cmd_clean "$@" ;;
+  --alfred) cmd_alfred "${1:-}" ;;
+  ""|-h|--help|help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
+  *) die "unknown command: $sub (vpc --help)" ;;
+esac

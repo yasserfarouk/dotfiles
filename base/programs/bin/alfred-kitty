@@ -18,10 +18,12 @@
 # `use colima` projects start on entry and `colima-auto watch` stops when unused),
 # `present` (⌃⌥⌘P → `present-prep window toggle`: presentation / video-meeting mode on (checklist) ⇄ off), `presentall`
 # (stop everything after one y/N), `presentnet` (network check), `presentoff` (resume / reopen what it stopped),
+# `vpcsend` / `vpcshot` / `vpctext TEXT` / `vpcget` / `vpcopen` and the file action "Send to VPC" (→ `vpc`: text, images and files
+# to / from the NEC cloud VPC through Box Yasser/VPC-transfer, since NEC turns its clipboard and drive sharing off),
 # `dictate` (→ `koma-dictate`, the AeroSpace ⌃⌥⌘D: Alfred on Koma's `t` + Handy recording),
 # `ssh` (→ `sshto`: fuzzy-pick an ssh target, ↩ opens it in a new kitty tab, ⌥↩ in its own window),
 # `wm` (→ `wm-dash`: workmux dashboard in a centered, floating kitty window), `aero` (→ `aerospace-keys`: every AeroSpace
-# keybinding with its command and comment, fuzzy-found; ↩ runs it), `repo` (→ `gh-repos`: the repos of every gh account on
+# keybinding with its command and comment, fuzzy-found; ↩ runs it), `float` (the AeroSpace ⌥⇧.: focused window tiled ⇄ floating), `repo` (→ `gh-repos`: the repos of every gh account on
 # github.com and the NEC GHE.com tenant; ↩ opens, ⌘ copies the ssh clone URL), `alfredinstall` (reruns `alfred-kitty install`), `go` (menu of all of these: picking one
 # opens Alfred on its keyword), and kitty as Alfred's terminal (Features > Terminal > Custom), so `>cmd` and workflow terminal commands run in kitty.
 # Usage: alfred-kitty install       write the workflow into Alfred's preferences, set the terminal, restart Alfred
@@ -87,6 +89,7 @@ write_workflow() {
     WF_FINDER_DOC="'$bin/alfred-kitty' finder --doc" \
     WF_SSH_LIST="'$bin/sshto' --alfred \"\$1\"" WF_SSH="'$bin/sshto' \${window:+--window} --exact \"\$1\" >/dev/null 2>&1" \
     WF_DASH="'$bin/wm-dash' >/dev/null 2>&1 &" \
+    WF_FLOAT="nohup '$bin/aerospace-keys' run main:alt-shift-period >/dev/null 2>&1 &" \
     WF_AERO_LIST="'$bin/aerospace-keys' --alfred \"\$1\"" WF_AERO="nohup '$bin/aerospace-keys' run \"\$1\" >/dev/null 2>&1 &" \
     WF_MENU="'$bin/alfred-kitty' search \"\$1\"" \
     WF_REPO_LIST="'$bin/gh-repos' --alfred \"\$1\"" \
@@ -107,6 +110,11 @@ esac" \
     WF_PRESENTNET="'$bin/present-prep' window net" \
     WF_PRESENTOFF="'$bin/present-prep' window restore" \
     WF_COLIMA="out=\$('$bin/colima-auto' \"\$1\" 2>&1 | tail -4); osascript -e 'on run a' -e 'display notification (item 1 of a) with title \"colima\"' -e 'end run' \"\$out\"" \
+    WF_VPCSEND="'$bin/vpc' send >/dev/null" WF_VPCSHOT="(sleep 0.3; '$bin/vpc' shot) >/dev/null 2>&1 &" \
+    WF_VPCTEXT="'$bin/vpc' text \"\$1\" >/dev/null" WF_VPCOPEN="'$bin/vpc' open" \
+    WF_VPCGET_LIST="'$bin/vpc' --alfred \"\$1\"" \
+    WF_VPCGET="if [ \"\${act:-}\" = reveal ]; then open -R \"\$1\"; else '$bin/vpc' get \"\$1\" >/dev/null; fi" \
+    WF_VPCFILES="$(script_body "'$bin/vpc' send") >/dev/null" \
     WF_FUZZY="'$bin/alfred-fuzzy'" \
     WF_RECENT="case \$act in
   open) open \"\$1\" ;;
@@ -155,7 +163,7 @@ ids = ["4B1E6A10-0001-4C1D-9A51-7E2D0C3F0001", "4B1E6A10-0002-4C1D-9A51-7E2D0C3F
        "4B1E6A10-0003-4C1D-9A51-7E2D0C3F0003", "4B1E6A10-0004-4C1D-9A51-7E2D0C3F0004",
        "4B1E6A10-0005-4C1D-9A51-7E2D0C3F0005", "4B1E6A10-0006-4C1D-9A51-7E2D0C3F0006",
        "4B1E6A10-0007-4C1D-9A51-7E2D0C3F0007", "4B1E6A10-0008-4C1D-9A51-7E2D0C3F0008"]
-ids += [f"4B1E6A10-{i:04d}-4C1D-9A51-7E2D0C3F{i:04d}" for i in range(9, 63)]
+ids += [f"4B1E6A10-{i:04d}-4C1D-9A51-7E2D0C3F{i:04d}" for i in range(9, 77)]
 MENU = [("new", "New NEC project / activity / patent / paper / code project / talk (⌃⌥⌘N)", "new "),
         ("sendto", "Move Finder's selection (or save the Outlook email) to a project folder, ⌘ copy (⌃⌥⌘M)", "sendto "),
         ("sendtonew", "New project / activity / patent / paper / code / talk, and send Finder's selection (or the Outlook email) there", "sendtonew "),
@@ -169,6 +177,7 @@ MENU = [("new", "New NEC project / activity / patent / paper / code project / ta
         ("note", "Markdown note in ~/temp, opened in nvim", "note "),
         ("wm", "workmux dashboard in a centered floating kitty window", "wm"),
         ("aero", "AeroSpace keybindings: find one, ↩ runs it", "aero "),
+        ("float", "Toggle the focused window between tiled and floating (AeroSpace ⌥⇧.)", "float"),
         ("repo", "GitHub repos of all gh accounts (github.com + NEC GHE): open, ⌘ copy clone URL", "repo "),
         ("jpsnip", "Snip a screen region, copy its text (OCR, Japanese too) (⌃⌥⌘O)", "jpsnip"),
         ("jptr", "Snip a screen region, copy its translation ja ↔ en (⌃⌥⌘J)", "jptr"),
@@ -179,12 +188,17 @@ MENU = [("new", "New NEC project / activity / patent / paper / code project / ta
         ("presentall", "Presentation mode: stop everything in the background that may slow you down, after one y/N", "presentall"),
         ("presentnet", "Network check for a presentation: loss, latency, jitter, speed (networkQuality, Cloudflare)", "presentnet"),
         ("presentoff", "Presentation mode off: reopen / resume what present stopped", "presentoff"),
+        ("vpcsend", "Send the clipboard (copied files, image or text) to the cloud VPC via Box", "vpcsend"),
+        ("vpcshot", "Snip a screen region and send it to the cloud VPC via Box", "vpcshot"),
+        ("vpctext", "Send TEXT to the cloud VPC as a .txt in Box", "vpctext "),
+        ("vpcget", "Get what the cloud VPC uploaded to Box: text / image to the clipboard, files to Downloads", "vpcget "),
+        ("vpcopen", "Open the Box VPC-transfer folder in Finder", "vpcopen"),
         ("colima", "Docker VM: up (stays on) / stop / status; projects with `use colima` start it themselves", "colima "),
         ("alfredinstall", "Reinstall this workflow (restarts Alfred)", "alfredinstall")]
 plist = {
     "bundleid": "com.yasser.alfred-kitty",
     "name": "kitty: yazi / tmux / note / projects / new / sendto",
-    "description": "File actions: open folders in yazi, open files/folders in a tmux session (kitty); note TEXT: Markdown note in ~/temp, opened in nvim; proj: project folder in its tmux session (tmuxinator or claude); new: NEC project/activity/patent, paper, code, talk (+ Outlook email); sendto: move files (or the Outlook email) to a project folder; sendtonew: the same into a new one; dl/shot: latest download / CleanShot capture; lastdl: open the newest download; jpsnip/jptr/jpshow: snip a screen region → its text / translation; dictate: dictate a Koma task; present: presentation mode on/off; wm: workmux dashboard; repo: GitHub repos of all gh accounts",
+    "description": "File actions: open folders in yazi, open files/folders in a tmux session (kitty); note TEXT: Markdown note in ~/temp, opened in nvim; proj: project folder in its tmux session (tmuxinator or claude); new: NEC project/activity/patent, paper, code, talk (+ Outlook email); sendto: move files (or the Outlook email) to a project folder; sendtonew: the same into a new one; dl/shot: latest download / CleanShot capture; lastdl: open the newest download; jpsnip/jptr/jpshow: snip a screen region → its text / translation; dictate: dictate a Koma task; present: presentation mode on/off; vpcsend/vpcshot/vpctext/vpcget: to / from the cloud VPC via Box; wm: workmux dashboard; repo: GitHub repos of all gh accounts",
     "createdby": "Yasser Mohammad",
     "readme": "Generated by ~/bin/alfred-kitty install (dotfiles: base/programs/bin/alfred-kitty); edits here are overwritten.",
     "webaddress": "", "version": "1.0", "disabled": False, "variablesdontexport": [],
@@ -215,7 +229,7 @@ plist = {
         script(ids[18], os.environ["WF_RECENT"]),
         keyword(ids[19], "alfredinstall", "Reinstall this workflow", "alfred-kitty install (restarts Alfred)", 2),
         script(ids[20], os.environ["WF_INSTALL"]),
-        listfilter(ids[21], "go", "alfred-kitty commands", "new, sendto, sendtonew, dl, lastdl, shot, proj, finder, term, ssh, note, wm, aero, repo, jpsnip, jptr, jpshow, dictate, pypi, colima, present, presentall, presentnet, presentoff, alfredinstall", MENU),
+        listfilter(ids[21], "go", "alfred-kitty commands", "new, sendto, sendtonew, dl, lastdl, shot, proj, finder, term, ssh, note, wm, aero, repo, jpsnip, jptr, jpshow, dictate, pypi, vpcsend, vpcshot, vpctext, vpcget, vpcopen, colima, present, presentall, presentnet, presentoff, alfredinstall", MENU),
         script(ids[22], os.environ["WF_MENU"]),
         keyword(ids[23], "wm", "workmux dashboard", "In a centered, floating kitty window", 2),
         script(ids[24], os.environ["WF_DASH"]),
@@ -266,6 +280,21 @@ plist = {
         script(ids[59], os.environ["WF_PRESENTNET"]),
         keyword(ids[60], "presentoff", "Presentation mode off", "Reopen the apps / resume what present stopped", 2),
         script(ids[61], os.environ["WF_PRESENTOFF"]),
+        keyword(ids[62], "vpcsend", "Send the clipboard to the VPC", "Copied files, else an image, else text → Box VPC-transfer/to-vpc", 2),
+        script(ids[63], os.environ["WF_VPCSEND"]),
+        keyword(ids[64], "vpcshot", "Snip a screen region to the VPC", "A PNG in Box VPC-transfer/to-vpc", 2),
+        script(ids[65], os.environ["WF_VPCSHOT"]),
+        keyword(ids[66], "vpctext", "Send text to the VPC", "vpctext TEXT: a .txt in Box VPC-transfer/to-vpc"),
+        script(ids[67], os.environ["WF_VPCTEXT"]),
+        scriptfilter(ids[68], "vpcget", "Get from the VPC", "Box VPC-transfer/from-vpc: ↩ text / image to the clipboard, other files to Downloads; ⌥ reveal",
+                     os.environ["WF_VPCGET_LIST"], alfred_filters=False, running="…"),
+        script(ids[69], os.environ["WF_VPCGET"]),
+        keyword(ids[70], "vpcopen", "Open VPC-transfer in Finder", "The Box folder shared with the cloud VPC", 2),
+        script(ids[71], os.environ["WF_VPCOPEN"]),
+        trigger(ids[72], "Send to VPC", [], 1),
+        script(ids[73], os.environ["WF_VPCFILES"]),
+        keyword(ids[74], "float", "Tile ⇄ float the window", "The focused window: tiled ⇄ floating in AeroSpace (⌥⇧.)", 2),
+        script(ids[75], os.environ["WF_FLOAT"]),
     ],
     # ⌘↩ on a project: the "Open in tmux" script (kitty-tmux PATH, yazi)
     "connections": {ids[0]: [link(ids[1])], ids[2]: [link(ids[3])], ids[4]: [link(ids[5])],
@@ -282,7 +311,10 @@ plist = {
                     ids[40]: [link(ids[41])], ids[42]: [link(ids[43])], ids[44]: [link(ids[45])], ids[46]: [link(ids[47])],
                     ids[48]: [link(ids[49]), link(ids[49], OPT)], ids[50]: [link(ids[51])],
                     ids[52]: [link(ids[53])], ids[54]: [link(ids[55])], ids[56]: [link(ids[57])],
-                    ids[58]: [link(ids[59])], ids[60]: [link(ids[61])]},
+                    ids[58]: [link(ids[59])], ids[60]: [link(ids[61])],
+                    ids[62]: [link(ids[63])], ids[64]: [link(ids[65])], ids[66]: [link(ids[67])],
+                    ids[68]: [link(ids[69]), link(ids[69], OPT)], ids[70]: [link(ids[71])], ids[72]: [link(ids[73])],
+                    ids[74]: [link(ids[75])]},
     "uidata": {ids[0]: {"xpos": 30, "ypos": 15}, ids[1]: {"xpos": 230, "ypos": 15},
                ids[2]: {"xpos": 30, "ypos": 150}, ids[3]: {"xpos": 230, "ypos": 150},
                ids[4]: {"xpos": 30, "ypos": 285}, ids[5]: {"xpos": 230, "ypos": 285},
@@ -311,7 +343,9 @@ plist = {
                ids[54]: {"xpos": 30, "ypos": 3525}, ids[55]: {"xpos": 230, "ypos": 3525},
                ids[56]: {"xpos": 30, "ypos": 3660}, ids[57]: {"xpos": 230, "ypos": 3660},
                ids[58]: {"xpos": 30, "ypos": 3795}, ids[59]: {"xpos": 230, "ypos": 3795},
-               ids[60]: {"xpos": 30, "ypos": 3930}, ids[61]: {"xpos": 230, "ypos": 3930}},
+               ids[60]: {"xpos": 30, "ypos": 3930}, ids[61]: {"xpos": 230, "ypos": 3930},
+               **{ids[62 + 2 * k]: {"xpos": 30, "ypos": 4065 + 135 * k} for k in range(7)},
+               **{ids[63 + 2 * k]: {"xpos": 230, "ypos": 4065 + 135 * k} for k in range(7)}},
 }
 with open(sys.argv[1], "wb") as f:
     plistlib.dump(plist, f)
@@ -343,7 +377,7 @@ install() {
 	do shell script quoted form of \"$bin/alfred-kitty\" & \" run \" & quoted form of q & \" > /dev/null 2>&1 &\"
 end alfred_script"
   restart_alfred
-  echo "Alfred: file actions \"Open in Yazi\" / \"Open in tmux\" and keywords \"note\", \"proj\", \"new\" (⌃⌥⌘N), \"sendto\" (⌃⌥⌘M), \"sendtonew\", \"finder\", \"term\" (⌃⌥⌘T), \"ssh\", \"dl\", \"lastdl\", \"shot\", \"jpsnip\", \"jptr\", \"jpshow\", \"dictate\", \"pypi\", \"colima\", \"present\" (⌃⌥⌘P), \"presentall\", \"presentnet\", \"presentoff\", \"wm\", \"aero\", \"repo\", \"alfredinstall\", \"go\" (menu) installed; terminal commands now run in kitty"
+  echo "Alfred: file actions \"Open in Yazi\" / \"Open in tmux\" and keywords \"note\", \"proj\", \"new\" (⌃⌥⌘N), \"sendto\" (⌃⌥⌘M), \"sendtonew\", \"finder\", \"term\" (⌃⌥⌘T), \"ssh\", \"dl\", \"lastdl\", \"shot\", \"jpsnip\", \"jptr\", \"jpshow\", \"dictate\", \"pypi\", \"vpcsend\", \"vpcshot\", \"vpctext\", \"vpcget\", \"vpcopen\" (+ file action \"Send to VPC\"), \"colima\", \"present\" (⌃⌥⌘P), \"presentall\", \"presentnet\", \"presentoff\", \"wm\", \"aero\", \"float\" (⌥⇧.), \"repo\", \"alfredinstall\", \"go\" (menu) installed; terminal commands now run in kitty"
 }
 
 uninstall() {

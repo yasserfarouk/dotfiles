@@ -180,3 +180,7 @@ export SDKMAN_DIR="$HOME/.sdkman"
 [[ -s "$HOME/.sdkman/bin/sdkman-init.sh" ]] && source "$HOME/.sdkman/bin/sdkman-init.sh"
 
 fpath+=~/.zfunc; autoload -Uz compinit; compinit
+
+
+# Added by Antigravity CLI installer
+export PATH="/Users/yasser/.local/bin:$PATH"

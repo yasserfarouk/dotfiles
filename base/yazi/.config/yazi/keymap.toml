@@ -138,6 +138,14 @@ run = '''
 '''
 desc = "Reveal selection (or hovered) in Finder"
 
+# a new Finder window (not `open .`, which may reuse one on another AeroSpace workspace); shell runs in the cwd
+[[mgr.prepend_keymap]]
+on = [ "g", "F" ]
+run = '''
+  shell '~/bin/alfred-kitty finder "$PWD"'
+'''
+desc = "Open the current folder in Finder"
+
 # The preset's mtime/btime/size sort keys also switch the linemode; keep "size_mtime" instead.
 [[mgr.prepend_keymap]]
 on   = [ ",", "m" ]
