@@ -8,9 +8,14 @@ config-version = 2
 
 # You can use it to add commands that run after AeroSpace startup.
 # Available commands : https://nikitabobko.github.io/AeroSpace/commands
+# borders (JankyBorders) highlights the focused window, but only when its workspace has more than one
+# window: borders-auto.sh starts it and switches the colour on/off on every focus/workspace change
+# (and on-window-closed.sh after a close)
 after-startup-command = [
-  'exec-and-forget borders active_color=0xffe1e3e4 inactive_color=0xff494d64 width=5.0'
+  'exec-and-forget ~/.config/aerospace/borders-auto.sh'
 ]
+on-focus-changed = ['exec-and-forget ~/.config/aerospace/borders-auto.sh']
+exec-on-workspace-change = ['/bin/bash', '-c', '~/.config/aerospace/borders-auto.sh']
 
 # Start AeroSpace at login
 start-at-login = true
@@ -116,6 +121,7 @@ gaps.outer.right =      5
     alt-shift-slash = 'mode layout'   # then g grid, s master-accordion, m main, t two-left, v vertical, h horizontal, a accordion
     alt-period = 'exec-and-forget ~/.config/aerospace/layout-cycle.sh grid'   # grid: 3 windows → one left, two right; 4 → 2x2
     alt-comma = 'layout accordion horizontal vertical'   # only the focused window's container
+    alt-shift-period = ['layout floating tiling', 'exec-and-forget ~/.config/aerospace/layout-cycle.sh regrid']   # focused window: tiled ⇄ floating, the tiles re-gridded (Alfred `float`)
     # focused window takes the whole left/right/top/bottom half, the others share the rest
     cmd-alt-left = 'exec-and-forget ~/.config/aerospace/layout-cycle.sh left'
     cmd-alt-right = 'exec-and-forget ~/.config/aerospace/layout-cycle.sh right'

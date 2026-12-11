@@ -7,6 +7,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 dir=$(cd "$(dirname "$0")" && pwd) state=$HOME/.cache/aerospace-layout
 # one run per burst (closing an app destroys all its windows at once)
 mkdir -p "$state"; echo $$ >"$state/.closed"; sleep 0.1; [ "$(cat "$state/.closed")" = $$ ] || exit 0
+"$dir/borders-auto.sh"   # one window left → no highlight
 
 ws=$(aerospace list-workspaces --focused) || exit 0
 tiled=$(aerospace list-windows --workspace "$ws" --format '%{window-id}|%{window-layout}' |

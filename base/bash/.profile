@@ -9,3 +9,7 @@ unset _brew
 [ -f ~/.postprofile ] && . ~/.postprofile
 # interactive bash: the rc file (bash itself doesn't read ~/.bashrc in login shells)
 if [ -n "$BASH_VERSION" ] && [ -n "$PS1" ] && [ -f ~/.bashrc ]; then . ~/.bashrc; fi
+
+
+# Added by Antigravity CLI installer
+export PATH="/Users/yasser/.local/bin:$PATH"

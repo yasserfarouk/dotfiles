@@ -17,3 +17,7 @@ if [ -z ZPROFILE_EXPORTED ]; then
 	[ -f ~/.postzprofile ] && source ~/.postzprofile
 	export ZPROFILE_EXPORTED=1
 fi
+
+
+# Added by Antigravity CLI installer
+export PATH="/Users/yasser/.local/bin:$PATH"

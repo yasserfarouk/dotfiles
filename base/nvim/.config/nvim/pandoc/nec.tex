@@ -1,0 +1,123 @@
+% NEC look for the pandoc → XeLaTeX PDFs made from markdown and rst in nvim
+% (<leader>m* in lua/plugins/markdown.lua). Included after pandoc's own
+% preamble (--include-in-header), so it can restyle what pandoc defines.
+% Colours: the 2026 NEC template palette (~/templates/NEC/2026/latex).
+
+\makeatletter
+
+% ── NEC palette ──────────────────────────────────────────────────────────────
+\definecolor{NECBlue}{HTML}{0F1ED2}        % primary
+\definecolor{NECBrightBlue}{HTML}{2C69FF}
+\definecolor{NECLink}{HTML}{4673FA}
+\definecolor{NECTeal}{HTML}{14CDB4}
+\definecolor{NECTealDark}{HTML}{0B8A79}    % teal dark enough for text
+\definecolor{NECLime}{HTML}{C8E60A}
+\definecolor{NECOrange}{HTML}{FF8C00}
+\definecolor{NECMagenta}{HTML}{E61E8C}
+\definecolor{NECNavy}{HTML}{282D3C}        % text
+\definecolor{NECSlate}{HTML}{3C4256}
+\definecolor{NECGrayText}{HTML}{535A6E}
+\definecolor{NECGrayLight}{HTML}{A7AFC1}
+\definecolor{NECCard}{HTML}{EDEFF3}
+
+\color{NECNavy}
+\linespread{1.08}
+
+% ── Headings: sans, NEC blue, a rule under sections ─────────────────────────
+\usepackage{titlesec}
+\titleformat{\section}{\sffamily\Large\bfseries\color{NECBlue}}
+  {\thesection}{0.6em}{}[{\color{NECBlue}\vspace{2pt}\titlerule[0.8pt]}]
+\titleformat{\subsection}{\sffamily\large\bfseries\color{NECNavy}}
+  {\color{NECBlue}\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\sffamily\normalsize\bfseries\color{NECSlate}}
+  {\thesubsubsection}{0.6em}{}
+\titleformat{\paragraph}[runin]{\sffamily\normalsize\bfseries\color{NECSlate}}
+  {\theparagraph}{0.6em}{}
+\titlespacing*{\section}{0pt}{3.2ex plus 1ex minus .2ex}{1.6ex plus .2ex}
+\titlespacing*{\subsection}{0pt}{2.6ex plus 1ex minus .2ex}{1ex plus .2ex}
+\titlespacing*{\subsubsection}{0pt}{2ex plus .8ex minus .2ex}{.6ex plus .2ex}
+\titlespacing*{\paragraph}{0pt}{1.6ex plus .5ex minus .2ex}{1em}
+
+% ── Title block ──────────────────────────────────────────────────────────────
+\usepackage{titling}
+% the running header keeps the title (titlesec's \thetitle is the heading number)
+\providecommand{\nec@runtitle}{}
+\let\nec@title\title
+\renewcommand{\title}[1]{\nec@title{#1}\gdef\nec@runtitle{#1}}
+\setlength{\droptitle}{-3em}
+\pretitle{\begin{flushleft}\sffamily\fontsize{24}{29}\selectfont\bfseries\color{NECBlue}}
+\posttitle{\par\end{flushleft}\vspace{-0.6em}{\color{NECBlue}\rule{\linewidth}{1.6pt}}\par\vspace{0.4em}}
+\preauthor{\begin{flushleft}\sffamily\large\color{NECNavy}}
+\postauthor{\par\end{flushleft}}
+\predate{\begin{flushleft}\sffamily\small\color{NECGrayText}}
+\postdate{\par\end{flushleft}\vspace{1em}}
+
+% ── Running header / footer ──────────────────────────────────────────────────
+\usepackage{fancyhdr}
+\setlength{\headheight}{15pt}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\footnotesize\color{NECGrayText}{\let\thanks\@gobble\nec@runtitle}}
+\fancyhead[R]{\sffamily\footnotesize\bfseries\color{NECBlue}\thepage}
+\renewcommand{\headrule}{{\color{NECGrayLight}\hrule height 0.4pt}}
+\renewcommand{\footrulewidth}{0pt}
+\fancypagestyle{plain}{% first page and chapter openings
+  \fancyhf{}\renewcommand{\headrule}{}%
+  \fancyfoot[C]{\sffamily\footnotesize\color{NECGrayText}\thepage}}
+
+% ── Table of contents ────────────────────────────────────────────────────────
+\usepackage{tocloft}
+\renewcommand{\cftsecfont}{\sffamily\bfseries\color{NECNavy}}
+\renewcommand{\cftsecpagefont}{\sffamily\bfseries\color{NECBlue}}
+\renewcommand{\cftsubsecfont}{\color{NECNavy}}
+\renewcommand{\cftsubsecpagefont}{\color{NECGrayText}}
+\renewcommand{\cftsecleader}{\cftdotfill{\cftdotsep}}
+\setlength{\cftbeforesecskip}{4pt}
+\renewcommand{\cfttoctitlefont}{\sffamily\Large\bfseries\color{NECBlue}}
+\renewcommand{\cftaftertoctitle}{\par\vspace{-0.4em}{\color{NECBlue}\rule{\linewidth}{0.8pt}}}
+
+% ── Lists ────────────────────────────────────────────────────────────────────
+\renewcommand{\labelitemi}{\textcolor{NECBlue}{\small\textbullet}}
+\renewcommand{\labelitemii}{\textcolor{NECBrightBlue}{\normalfont\textendash}}
+\renewcommand{\labelitemiii}{\textcolor{NECGrayText}{\textperiodcentered}}
+\renewcommand{\labelenumi}{\textcolor{NECBlue}{\sffamily\bfseries\theenumi.}}
+
+% ── Boxes: code, quotes, admonitions ─────────────────────────────────────────
+\usepackage[most]{tcolorbox}
+\tcbset{necbase/.style={enhanced, breakable, arc=1.5pt, outer arc=1.5pt,
+  boxrule=0pt, frame hidden, left=8pt, right=8pt, top=5pt, bottom=5pt,
+  before skip=8pt, after skip=8pt}}
+
+% code blocks (pandoc's Shaded wraps highlighted code; doc-filter.lua wraps
+% code without a language in it too)
+\ifdefined\Shaded
+  \renewenvironment{Shaded}{\begin{tcolorbox}[necbase, colback=NECCard,
+    borderline west={2.5pt}{0pt}{NECBrightBlue}, fontupper=\small]}{\end{tcolorbox}}
+\else
+  \newenvironment{Shaded}{\begin{tcolorbox}[necbase, colback=NECCard,
+    borderline west={2.5pt}{0pt}{NECBrightBlue}, fontupper=\small]}{\end{tcolorbox}}
+\fi
+
+% block quotes
+\renewenvironment{quote}{\begin{tcolorbox}[necbase, colback=NECCard!45,
+  borderline west={2.5pt}{0pt}{NECTeal}, fontupper=\itshape\color{NECSlate}]}{\end{tcolorbox}}
+
+% admonitions: \begin{necadmon}{colour}{title} … \end{necadmon} (doc-filter.lua)
+\newenvironment{necadmon}[2]{%
+  \begin{tcolorbox}[necbase, colback=#1!7, borderline west={3pt}{0pt}{#1},
+    before upper={{\sffamily\small\bfseries\color{#1}#2}\par\smallskip}]}%
+  {\end{tcolorbox}}
+
+% ── Tables ───────────────────────────────────────────────────────────────────
+\usepackage{colortbl}
+\arrayrulecolor{NECBlue}
+\renewcommand{\arraystretch}{1.25}
+\setlength{\heavyrulewidth}{1pt}
+\setlength{\lightrulewidth}{0.5pt}
+
+% ── Captions, links, inline code ─────────────────────────────────────────────
+\captionsetup{font={small,sf}, labelfont={bf,color=NECBlue}}
+\let\nec@oldtexttt\texttt
+\renewcommand{\texttt}[1]{{\color{NECSlate}\nec@oldtexttt{#1}}}
+
+\makeatother

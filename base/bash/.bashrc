@@ -66,3 +66,7 @@ if [ -f ~/.fzf.bash ]; then
 elif command -v fzf >/dev/null; then
 	eval "$(fzf --bash 2>/dev/null)"
 fi
+
+
+# Added by Antigravity CLI installer
+export PATH="/Users/yasser/.local/bin:$PATH"

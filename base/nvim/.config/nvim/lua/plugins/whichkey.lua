@@ -18,7 +18,7 @@ return {
 				{ "<leader>g", group = "git" },
 				{ "<leader>i", group = "trouble" },
 				{ "<leader>l", group = "LateX" },
-				{ "<leader>m", group = "markdown" },
+				{ "<leader>m", group = "markdown/rst" },
 				{ "<leader>p", group = "OpenCode" },
 				{ "<leader>s", group = "search" },
 				{ "<leader>t", group = "test" },
