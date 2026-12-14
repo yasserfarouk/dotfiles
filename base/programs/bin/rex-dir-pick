@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Directory picker for Rex's Alt-g popup over ~/bin/project-dirs (the Rex counterpart of tmux-dir-pick).
+# Each picked folder gets a Rex session named after it, started there, or the existing session of that
+# name is reused; the Rex app then switches to the last one picked.
+REX=${REX_BIN:-"$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"}
+dirs=$(~/bin/project-dirs |
+  command fzf --multi --height=100% --preview-window=right:50% --preview 'ls -A --color=always {} 2>/dev/null || ls -AG {}') || exit 0
+cur=$("$REX" whoami --json 2>/dev/null | jq -r '.session_id // empty')
+last=
+while IFS= read -r d; do
+  [ -d "$d" ] || continue
+  name=$(basename "$d")
+  id=$("$REX" ls --json | jq -r --arg n "$name" '[.sessions[] | select(.label == $n)][0].session_id // empty')
+  [ -z "$id" ] && id=$("$REX" new "$name" --cwd "$d" --json | jq -r '.session_id // .session.session_id // empty')
+  [ -n "$id" ] && last=$id
+done <<<"$dirs"
+[ -z "$last" ] && exit 0
+# Run from Rex's Alt key binding: hand the session to the binding, which switches the app itself.
+if [ -n "$REX_PICK_OUT" ]; then printf '%s\n' "$last" >"$REX_PICK_OUT"; exit 0; fi
+# Run by hand: ask the Rex app to switch (needs Remote Control on in Rex's Settings > General).
+client=$("$REX" api call client.list '{}' | jq -r --arg cur "$cur" \
+  '[.clients[] | select(.info.kind == "app")] | (map(select((.session_ids // []) | index($cur))) + .)[0].client_id // empty')
+[ -n "$client" ] && exec "$REX" -C "$client" do session.select session_id="$last" >/dev/null

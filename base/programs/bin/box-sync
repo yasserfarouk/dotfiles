@@ -2,8 +2,9 @@
 # One-way mirror of the Box storage folder into a local folder (Box -> local, never back).
 # Local changes in the mirror are overwritten/deleted on the next run.
 # Usage: box-sync [run] [-n]          sync now (-n: dry run)
-#        box-sync install [HH:MM]     run daily via launchd (default 13:00)
+#        box-sync install [HH:MM]     run daily via launchd (default 12:00)
 #        box-sync uninstall | status
+#        box-sync test                run the launchd job now (checks Full Disk Access)
 # Env:   BOX_SYNC_SRC  (default ~/Library/CloudStorage/Box-Box/Yasser/storage)
 #        BOX_SYNC_DEST (default ~/code/storage)
 set -euo pipefail
@@ -14,6 +15,11 @@ plist=$HOME/Library/LaunchAgents/$label.plist
 log=$HOME/Library/Logs/box-sync.log
 marker=.box-sync-mirror
 lock=${TMPDIR:-/tmp}/box-sync.lock
+# launchd runs this tiny launcher, so Full Disk Access (needed for ~/Library/CloudStorage) goes to it, not to bash
+agent=$HOME/Library/Application\ Support/box-sync/box-sync-agent
+# and this one lets the job download Box Drive's online-only ("dataless") files on read: launchd jobs get
+# EDEADLK ("Resource deadlock avoided") otherwise. A separate binary, so rebuilding it keeps the agent's grant.
+materialize=$HOME/Library/Application\ Support/box-sync/box-sync-materialize
 die() { echo "box-sync: $*" >&2; exit 1; }
 
 # prefer homebrew rsync 3.x; launchd's PATH only has Apple's openrsync
@@ -28,35 +34,91 @@ run() {
   [ "${1:-}" = -n ] && dry=(-n)
   # an empty/missing source (Box signed out, not mounted) would wipe the mirror via --delete
   [ -d "$src" ] || die "source missing: $src"
-  [ -n "$(ls -A "$src" 2>/dev/null)" ] || die "source is empty, refusing to sync: $src"
+  local listing
+  listing=$(ls -A "$src" 2>&1) || die "cannot read $src (${listing##*: }); under launchd give Full Disk Access to: $agent"
+  [ -n "$listing" ] || die "source is empty, refusing to sync: $src"
   if [ -d "$dest" ] && [ ! -e "$dest/$marker" ] && [ -n "$(ls -A "$dest")" ]; then
     die "$dest is not empty and is not a box-sync mirror; refusing to overwrite it"
   fi
   mkdir "$lock" 2>/dev/null || die "another sync is running (lock $lock)"
-  trap 'rmdir "$lock"' EXIT
+  trap 'rc=$?; rmdir "$lock"; exit $rc' EXIT
   if [ ${#dry[@]} -eq 0 ]; then
     mkdir -p "$dest" && touch "$dest/$marker"
   fi
   echo "== $(date '+%F %T') box-sync $src -> $dest ${dry[*]:-}"
   local rc=0
-  "$(rsync_bin)" -a --delete --stats "${dry[@]}" \
+  "$(rsync_bin)" -a --delete --stats ${dry[@]+"${dry[@]}"} \
     --exclude="/$marker" --exclude=.DS_Store --exclude='~$*' --exclude='.~lock.*#' \
     "$src/" "$dest/" || rc=$?
   # 24 = files vanished during transfer (normal with Box); 23 skips deletions, so it's safe to report
   [ $rc -eq 0 ] || [ $rc -eq 24 ] || die "rsync failed (exit $rc)"
 }
 
+build_agent() {
+  local code hash
+  code='#include <spawn.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+extern char **environ;
+int main(int argc, char **argv) {
+  pid_t pid; int st, rc;
+  if (argc < 2) { fprintf(stderr, "usage: box-sync-agent PROGRAM [ARGS...]\n"); return 64; }
+  rc = posix_spawn(&pid, argv[1], NULL, NULL, argv + 1, environ);
+  if (rc) { fprintf(stderr, "box-sync-agent: %s: %s\n", argv[1], strerror(rc)); return 126; }
+  while (waitpid(pid, &st, 0) < 0) {}
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}'
+  hash=$(printf '%s' "$code" | shasum | cut -c1-12)
+  mkdir -p "$(dirname "$agent")"
+  if [ -x "$agent" ] && [ "$(cat "$agent.src-hash" 2>/dev/null)" = "$hash" ]; then return 0; fi
+  command -v cc >/dev/null || { echo "box-sync: no C compiler (xcode-select --install); /bin/bash will need Full Disk Access" >&2; return 1; }
+  printf '%s\n' "$code" | cc -O2 -x c -o "$agent" - || return 1
+  codesign -s - -f -i "$label-agent" "$agent" >/dev/null 2>&1 || true
+  echo "$hash" >"$agent.src-hash"
+  echo "box-sync: built $agent (new binary: grant it Full Disk Access again)"
+  agent_rebuilt=1
+}
+
+build_materialize() {
+  local code hash
+  code='#include <sys/resource.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+int main(int argc, char **argv) {
+  if (argc < 2) { fprintf(stderr, "usage: box-sync-materialize PROGRAM [ARGS...]\n"); return 64; }
+  if (setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_ON))
+    fprintf(stderr, "box-sync-materialize: setiopolicy_np: %s\n", strerror(errno));
+  execv(argv[1], argv + 1);
+  fprintf(stderr, "box-sync-materialize: %s: %s\n", argv[1], strerror(errno));
+  return 126;
+}'
+  hash=$(printf '%s' "$code" | shasum | cut -c1-12)
+  mkdir -p "$(dirname "$materialize")"
+  if [ -x "$materialize" ] && [ "$(cat "$materialize.src-hash" 2>/dev/null)" = "$hash" ]; then return 0; fi
+  command -v cc >/dev/null || return 1
+  printf '%s\n' "$code" | cc -O2 -x c -o "$materialize" - || return 1
+  codesign -s - -f -i "$label-materialize" "$materialize" >/dev/null 2>&1 || true
+  echo "$hash" >"$materialize.src-hash"
+}
+
 install() {
-  local t=${1:-13:00} h m
+  local t=${1:-12:00} h m prog=() a
   [[ $t =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || die "time must be HH:MM"
   h=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]}))
   mkdir -p "${plist%/*}" "${log%/*}"
+  build_agent && prog=("$agent")
+  build_materialize && prog+=("$materialize")
+  # job-notify posts a notification when the run fails
+  prog+=(/bin/bash "$HOME/bin/job-notify" box-sync "$log" -- /bin/bash "$HOME/bin/box-sync" run)
   cat >"$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$HOME/bin/box-sync</string><string>run</string></array>
+  <key>ProgramArguments</key><array>$(for a in "${prog[@]}"; do printf '<string>%s</string>' "$a"; done)</array>
   <key>EnvironmentVariables</key><dict>
     <key>BOX_SYNC_SRC</key><string>$src</string>
     <key>BOX_SYNC_DEST</key><string>$dest</string>
@@ -69,6 +131,11 @@ EOF
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$plist"
   printf 'box-sync: daily at %02d:%02d, %s -> %s (log %s)\n' "$h" "$m" "$src" "$dest" "$log"
+  if [ -n "${agent_rebuilt:-}" ]; then
+    echo "box-sync: give Full Disk Access to box-sync-agent (drag it from the Finder window into the list), then: box-sync test"
+    open -R "$agent" 2>/dev/null || true
+    open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" 2>/dev/null || true
+  fi
 }
 
 uninstall() {
@@ -96,6 +163,7 @@ case ${1:-run} in
   install) shift; install "$@" ;;
   uninstall) uninstall ;;
   status) status ;;
-  -h|--help|help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) die "unknown command: $1 (run|install|uninstall|status)" ;;
+  test) launchctl kickstart "gui/$(id -u)/$label" && sleep 3 && tail -n 5 "$log" ;;
+  -h|--help|help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $1 (run|install|uninstall|status|test)" ;;
 esac

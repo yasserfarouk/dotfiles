@@ -1,0 +1,38 @@
+#!/bin/bash
+# Run a scheduled job's command; when it fails, post a macOS notification (click = open the log).
+# Usage: job-notify NAME LOG -- COMMAND [ARGS...]     (in a launchd plist's ProgramArguments)
+#        job-notify --say NAME MESSAGE [LOG]          just post a notification
+# Notifier: terminal-notifier (brew), else Hammerspoon (hs), else osascript — osascript alone
+# is often dropped silently when called from a launchd job.
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH
+
+notify() { # TITLE MESSAGE [LOG]
+  local title=$1 msg=$2 log=${3:-}
+  if command -v terminal-notifier >/dev/null; then
+    # it stays alive until the notification is clicked or dismissed (for -open): detach so the job can end
+    nohup terminal-notifier -title "$title" -message "$msg" -group "job-notify-${group:-$title}" -sound Basso \
+      ${log:+-open "file://$log"} >/dev/null 2>&1 &
+    return
+  fi
+  if command -v hs >/dev/null && pgrep -qx Hammerspoon; then
+    local lua
+    lua=$(printf 'hs.notify.new({title=%q, informativeText=%q, withdrawAfter=0}):send()' "$title" "$msg")
+    hs -t 5 -c "$lua" >/dev/null 2>&1 && return
+  fi
+  osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' \
+    "$title" "$msg" >/dev/null 2>&1
+}
+
+if [ "${1:-}" = --say ]; then
+  [ $# -ge 3 ] || { echo "usage: job-notify --say NAME MESSAGE [LOG]" >&2; exit 64; }
+  notify "$2" "$3" "${4:-}"; exit 0
+fi
+[ $# -ge 4 ] && [ "$3" = -- ] || { echo "usage: job-notify NAME LOG -- COMMAND [ARGS...]" >&2; exit 64; }
+name=$1 log=$2; shift 3
+"$@"
+rc=$?
+if [ $rc -ne 0 ]; then
+  last=$( [ -f "$log" ] && tail -n 1 "$log" | cut -c1-200 )
+  group=$name notify "$name failed (exit $rc)" "${last:-see $log}" "$log"
+fi
+exit $rc

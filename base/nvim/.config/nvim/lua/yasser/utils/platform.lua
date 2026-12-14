@@ -230,8 +230,17 @@ end
 function M.obsidian_vault()
 	local home = M.home()
 	if M.is_mac then
-		-- macOS iCloud path
-		return M.join(home, "Library", "Mobile Documents", "iCloud~md~obsidian", "Documents", "yasser")
+		-- macOS: the vault lives on Box now; the old iCloud location is the fallback
+		local possible = {
+			M.join(home, "Library", "CloudStorage", "Box-Box", "Yasser", "storage", "obsidian", "yasser"),
+			M.join(home, "Library", "Mobile Documents", "iCloud~md~obsidian", "Documents", "yasser"),
+		}
+		for _, path in ipairs(possible) do
+			if M.exists(path) then
+				return path
+			end
+		end
+		return possible[1]
 	elseif M.is_windows then
 		-- Windows: common Obsidian vault locations
 		local possible = {
