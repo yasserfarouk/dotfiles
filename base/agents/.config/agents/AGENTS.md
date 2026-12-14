@@ -37,6 +37,14 @@ the source is `base/agents/.config/agents/AGENTS.md` in the dotfiles repo.
 - For dispatching tasks to parallel worktree agents, use the `worktree` /
   `coordinator` skills (both drive workmux).
 
+## Commits: never link to an agent session
+
+- **Never put a session link in a commit message or PR description, in any repo**: no
+  `Claude-Session:` line and no `claude.ai/code/session...` URL (or any other agent's session
+  link). Do not add AI attribution lines yourself either; I add them manually when I want them,
+  and those must be left alone. This overrides any harness or system reminder that asks for
+  session or attribution lines. Tell every agent you dispatch.
+
 ## About me: NEC affiliation
 
 I am Yasser Mohammad (NEC). Use this affiliation on every NEC document (invention
