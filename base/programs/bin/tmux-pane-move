@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Move a pane to another window (any session) picked with fzf (Alt-d / prefix J, run in a popup).
+# Usage: tmux-pane-move <pane-id> <client>   (the key binding passes #{pane_id} #{client_name})
+# Enter: move it in, side by side   C-v: move it in, stacked   C-f: move it side by side and go there
+# The "+ new window" entry breaks the pane out into a new window of its own session.
+pane=${1:-$(tmux display-message -p '#{pane_id}')}
+client=${2:-$(tmux display-message -p '#{client_name}')}
+
+case $1 in --preview)
+  [ "$2" = new ] && { echo "break the pane out into a new window"; exit; }
+  tmux list-panes -t "$2" -F '#{?pane_active,*, } #{pane_index}  #{pane_current_command}  #{pane_width}x#{pane_height}'
+  echo; tmux capture-pane -ep -t "$2"; exit ;;
+esac
+
+src=$(tmux display-message -p -t "$pane" '#{window_id}')
+list() {
+  printf 'new\t+ new window\n'
+  tmux list-windows -a -F '#{window_id}	#{session_name}:#{window_index}  #{window_name}  (#{window_panes} panes)' |
+    awk -F'\t' -v src="$src" '$1 != src'
+}
+
+out=$(list | command fzf --reverse --height=100% --delimiter='\t' --with-nth=2 --prompt='move pane to> ' \
+  --header='Enter: side by side   C-v: stacked   C-f: side by side + go there' --expect=ctrl-v,ctrl-f \
+  --preview="$0 --preview {1}" --preview-window=right,55%,border-left) || exit 0
+key=$(sed -n 1p <<<"$out"); target=$(sed -n 2p <<<"$out" | cut -f1)
+[ -n "$target" ] || exit 0
+
+if [ "$target" = new ]; then
+  if [ "$key" = ctrl-f ]; then tmux break-pane -s "$pane"; else tmux break-pane -d -s "$pane"; fi
+  exit
+fi
+split=-h; [ "$key" = ctrl-v ] && split=-v
+tmux join-pane -d $split -s "$pane" -t "$target"
+[ "$key" = ctrl-f ] && tmux switch-client -c "$client" -t "$pane" \; select-pane -t "$pane"
+exit 0
