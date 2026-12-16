@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# cclaude [ARGS…]: start Claude Code in (experimental) code mode; all arguments go to claude.
+export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
+exec claude "$@"
