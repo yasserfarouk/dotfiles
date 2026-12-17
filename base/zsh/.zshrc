@@ -68,12 +68,16 @@ bindkey '^x^e' edit-command-line
 # Optimize compinit - only run once per day
 fpath+=$HOME/.zfunc
 autoload -Uz compinit
-# Check if compinit cache is older than 24 hours
-if [[ -n ~/.zcompdump(#qN.mh+24) ]]; then
-	compinit
-else
-	compinit -C  # Skip security check for speed
-fi
+# Full check (audit + new dump) only when the dump is missing or older than 24 hours; the (#q) glob qualifier needs
+# extended_glob, without it the test is always true
+() {
+	setopt local_options extended_glob
+	if [[ ! -s ~/.zcompdump || -n ~/.zcompdump(#qN.mh+24) ]]; then
+		compinit
+	else
+		compinit -C  # Skip security check for speed
+	fi
+}
 zstyle ':completion:*' menu select
 
 [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
@@ -172,15 +176,19 @@ fi
 export PATH="$HOME/.config/herd-lite/bin:$PATH"
 export PHP_INI_SCAN_DIR="$HOME/.config/herd-lite/bin:$PHP_INI_SCAN_DIR"
 
-# opencode
-export PATH=/home/yasser/.opencode/bin:$PATH
+# opencode: on PATH from ~/.exports (only if ~/.opencode/bin exists). Never put /home/... on PATH here: on macOS
+# /home is an autofs mount, so every command lookup through it wakes automountd/opendirectoryd (~50 ms each)
 
 #THIS MUST BE AT THE END OF THE FILE FOR SDKMAN TO WORK!!!
 export SDKMAN_DIR="$HOME/.sdkman"
-[[ -s "$HOME/.sdkman/bin/sdkman-init.sh" ]] && source "$HOME/.sdkman/bin/sdkman-init.sh"
-
-fpath+=~/.zfunc; autoload -Uz compinit; compinit
+# (~/.exports already ran it; again only if that didn't define sdk)
+(( $+functions[sdk] )) || { [[ -s "$HOME/.sdkman/bin/sdkman-init.sh" ]] && source "$HOME/.sdkman/bin/sdkman-init.sh"; }
+# (compinit runs once, above; ~/.zfunc is already on fpath)
 
 
 # Added by Antigravity CLI installer
-export PATH="/Users/yasser/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
+# nested shells (tmux panes, kitty, zsh -l) re-prepend everything: keep only the first copy of each PATH entry
+typeset -U path PATH
+# and drop /home/... entries inherited from older shells or the tmux server (autofs on macOS, see above)
+[[ $OSTYPE == darwin* ]] && path=(${path:#/home/*})
