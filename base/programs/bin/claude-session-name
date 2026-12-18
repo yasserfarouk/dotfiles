@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Name Claude Code sessions after their folder: `scml`, `koma`, and `scml-2`, `scml-3`, … when another live
+session already uses that folder or name.
+
+Hook (SessionStart and UserPromptSubmit in ~/.claude/settings.json): reads the hook JSON on stdin and, when the
+session has no title yet (an explicit `claude --name` or /rename always wins), prints
+{"hookSpecificOutput": {"hookEventName": EVENT, "sessionTitle": NAME}}. SessionStart names new, resumed and forked
+sessions; UserPromptSubmit renames sessions that were already running, on their next prompt.
+`claude-session-name [DIR]` just prints the name a session started in DIR (default: the current folder) would get.
+
+Live sessions are read from ~/.claude/sessions/<pid>.json (cwd, sessionId; undocumented format, so anything
+missing is skipped; a file whose pid is gone is ignored). Its `name` stays the generated one after a hook or /rename
+title, so each session's title is the last `custom-title` record near the end of its transcript
+(~/.claude/projects/*/<sessionId>.jsonl), else the name this script gave it (~/.local/state/claude-session-name/,
+needed until the first prompt writes the transcript), else that `name`. Never fails the hook: any error → no output, exit 0.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+SESSIONS = Path.home() / ".claude" / "sessions"
+PROJECTS = Path.home() / ".claude" / "projects"
+STATE = Path.home() / ".local" / "state" / "claude-session-name"
+
+
+def title_of(sid, fallback):
+    if not sid:
+        return fallback
+    for t in PROJECTS.glob(f"*/{sid}.jsonl"):
+        try:
+            with t.open("rb") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - 262144))
+                tail = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for line in reversed(tail.splitlines()):
+            if '"custom-title"' in line:
+                try:
+                    return json.loads(line)["customTitle"]
+                except (ValueError, KeyError):
+                    pass
+    try:
+        return (STATE / sid).read_text().strip() or fallback
+    except OSError:
+        return fallback
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def others(session_id):
+    """(cwd, name) of the other live sessions."""
+    out = []
+    for f in SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+            pid = int(d.get("pid") or f.stem)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not d.get("cwd") or (session_id and d.get("sessionId") == session_id) or pid == os.getppid():
+            continue
+        if alive(pid):
+            out.append((d["cwd"].rstrip("/"), title_of(d.get("sessionId"), d.get("name") or "")))
+    return out
+
+
+def unique_name(cwd, session_id=None):
+    cwd = cwd.rstrip("/") or "/"
+    base = os.path.basename(cwd) or "root"
+    live = others(session_id)
+    taken = {name for _, name in live}
+    # another session in the same folder (or in a folder of the same name) still on its generated title
+    if any(os.path.basename(c) == base for c, _ in live):
+        taken.add(base)
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base}-{n}", n + 1
+    return name
+
+
+def hook():
+    data = json.load(sys.stdin)
+    event = data.get("hook_event_name") or "SessionStart"
+    if event == "SessionStart" and data.get("source") not in (None, "startup", "resume", "fork"):
+        return
+    if (data.get("session_title") or "").strip():
+        return
+    sid = data.get("session_id")
+    name = unique_name(data.get("cwd") or os.getcwd(), sid)
+    if sid:
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+            (STATE / sid).write_text(name + "\n")
+            # forget sessions not seen for a month
+            for f in STATE.iterdir():
+                if f.stat().st_mtime < __import__("time").time() - 30 * 86400:
+                    f.unlink()
+        except OSError:
+            pass
+    json.dump({"hookSpecificOutput": {"hookEventName": event, "sessionTitle": name}}, sys.stdout)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+    elif len(sys.argv) > 1 and sys.argv[1] == "--hook" or not sys.stdin.isatty() and len(sys.argv) == 1:
+        try:
+            hook()
+        except Exception:
+            pass
+    else:
+        print(unique_name(os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")))
