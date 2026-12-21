@@ -4,9 +4,9 @@ set use_from = yes
 set envelope_from = yes
 
 set smtp_url = "smtps://yasserfarouk@gmail.com@smtp.gmail.com:465/"
-set smtp_pass = "***REMOVED***"
 set imap_user = "yasserfarouk@gmail.com"
-set imap_pass = "***REMOVED***"
+# smtp_pass / imap_pass: in ~/.muttrc.local, never in this (public) repo
+source "cat ~/.muttrc.local 2>/dev/null|"
 set folder = "imaps://imap.gmail.com:993"
 set spoolfile = "+INBOX"
 set ssl_force_tls = yes

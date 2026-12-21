@@ -25,3 +25,8 @@ id_ed25519*
 .*token
 *.secret
 .secrets
+
+# Per-machine settings and credentials
+.muttrc.local
+.gitconfig.local
+.zshenv.local

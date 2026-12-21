@@ -6,3 +6,10 @@ useDefault = true
 id = "token-or-secret-file"
 description = "File whose name marks it as a token/secret store"
 path = '''(?i)(^|/)\.?[^/.]*(token|secret|credential)s?(\.(txt|json|env|conf|cfg|ini|ya?ml))?$'''
+
+# Mail passwords: app passwords are plain lowercase letters, so the default entropy rules miss them.
+[[rules]]
+id = "mail-password"
+description = "Mail password in a mutt/msmtp-style config"
+regex = '''(?i)\b(?:imap|smtp|pop)_pass(?:word)?\s*[=:]\s*["']?([A-Za-z0-9][^\s"'`]{5,})'''
+secretGroup = 1

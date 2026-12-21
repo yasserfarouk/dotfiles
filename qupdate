@@ -40,6 +40,9 @@ mkdir -p "$HOME/.local/share/nvim/site"
 [ -e "$HOME/.vim" ] || [ -L "$HOME/.vim" ] || ln -s .local/share/nvim/site "$HOME/.vim"
 mkdir -p "$HOME/.vim/doc" 2>/dev/null || true
 
+# secret scanning before every commit and push
+git -C "$MYDIR" config core.hooksPath .githooks 2>/dev/null || true
+
 echo "Stowing all files"
 echo "------------------"
 stow_packages "$MYDIR/base"
