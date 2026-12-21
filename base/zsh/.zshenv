@@ -87,3 +87,7 @@ if [ -f "$HOME/.cargo/env" ]; then
 elif [ -d "$HOME/.cargo/bin" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
+
+# Machine-local environment (not tracked in dotfiles). Sourced last so it can
+# override anything above, and from .zshenv so non-interactive shells get it too.
+[ -f ~/.zshenv.local ] && source ~/.zshenv.local

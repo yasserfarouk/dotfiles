@@ -23,7 +23,7 @@
   pager = diff-so-fancy | less --tabs=4 -RFX
   editor = nvim
 	autocrlf = input
-	excludesfile = /Users/yasser/.gitignore_global
+	excludesfile = ~/.gitignore_global
 
 [difftool "sourcetree"]
 	cmd = opendiff \"$LOCAL\" \"$REMOTE\"
@@ -53,17 +53,20 @@
 	followTags = true
 [credential "https://github.com"]
 	helper = 
-	helper = !/opt/homebrew/bin/gh auth git-credential
+	helper = "!PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH gh auth git-credential"
 [credential "https://gist.github.com"]
 	helper = 
-	helper = !/opt/homebrew/bin/gh auth git-credential
+	helper = "!PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH gh auth git-credential"
 [url "ssh://git@yf/autoneg/"]
 	insteadOf = ssh://git@github.com/autoneg/
 [url "ssh://git@yf/yasserfarouk/"]
 	insteadOf = ssh://git@github.com/yasserfarouk/
 [credential "https://nec-corporation-emu.ghe.com"]
 	helper = 
-	helper = !/opt/homebrew/bin/gh auth git-credential
+	helper = "!PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH gh auth git-credential"
 [credential "https://gist.nec-corporation-emu.ghe.com"]
 	helper = 
-	helper = !/opt/homebrew/bin/gh auth git-credential
+	helper = "!PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH gh auth git-credential"
+# Per-machine settings (proxy, work email, ...), not in the repo. Keep this last so it overrides everything above.
+[include]
+	path = ~/.gitconfig.local
