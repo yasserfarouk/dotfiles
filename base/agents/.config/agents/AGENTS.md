@@ -54,6 +54,14 @@ proposals / Idea Sheets, decks, forms, author fields) — never guess another on
 - **Main group:** Agent Orchestration Platform Research Group (AOPRG)
 - **Secondary group:** AFF
 
+## Writing style: my own voice
+
+- **Always, in every paper and every project, without being asked:** for papers, abstracts, rebuttals, reviews, blog posts and any other non-business prose you write
+  or edit for me, use the `yasser-style` skill (`~/.claude/skills/yasser-style/SKILL.md`), which is
+  learned from my hand-written accepted papers. Sounding like me matters more than polished English.
+- Use it together with `humanize` whenever that runs. Where they disagree, `yasser-style` wins.
+- Business content (NEC decks, proposals, reports, patents) does not need it.
+
 ## Obsidian vault
 
 My current Obsidian vault is at
